@@ -1,0 +1,11 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-wiki-manager",
+      "options": {
+        "logLevel": "info"
+      }
+    }
+  ]
+}

@@ -1,0 +1,174 @@
+/**
+ * Build a small, task-oriented wiki brief for `wiki_context`.
+ *
+ * The brief is deliberately not a page dump: it carries the reasons a page
+ * matched, one or two useful sections, related links, coverage gaps, and cheap
+ * graph health. Git staleness is opt-in.
+ */
+import type { WikiGraph } from "./graph.js"
+import { searchWiki, type WikiSearchHit } from "./search.js"
+import { computeStaleness } from "./staleness.js"
+import type { SourceResolver } from "./source-refs.js"
+import { pageSetDrift } from "./sync.js"
+
+export interface WikiBriefInput {
+  graph: WikiGraph
+  displayDir: string
+  workspace: string
+  resolver?: SourceResolver
+  canonicalDir?: string
+  query?: string
+  paths?: string[]
+  tags?: string[]
+  budgetTokens?: number
+  limit?: number
+  freshness?: "none" | "top"
+}
+
+export interface WikiBriefResult {
+  text: string
+  hits: WikiSearchHit[]
+  missingPaths: string[]
+  tokens: number
+}
+
+const GOTCHA = /gotcha|decision|constraint|pitfall|tradeoff|lesson|limitation/i
+const MAX_EXCERPT = 520
+
+function clip(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim()
+  return flat.length > max ? `${flat.slice(0, Math.max(0, max - 1)).trimEnd()}...` : flat
+}
+
+function tokens(text: string): number {
+  return Math.ceil(text.length / 4)
+}
+
+function relatedPages(graph: WikiGraph, top: WikiSearchHit[], limit: number): string[] {
+  const seen = new Set(top.map((hit) => hit.page))
+  const related: string[] = []
+  for (const hit of top) {
+    const node = graph.pages.get(hit.page)
+    if (!node) continue
+    for (const id of [...node.outbound, ...node.inbound]) {
+      if (seen.has(id) || related.includes(id)) continue
+      if (!graph.pages.get(id)?.isContent) continue
+      related.push(id)
+      if (related.length >= limit) return related
+    }
+  }
+  return related
+}
+
+function bestExtraSection(graph: WikiGraph, hit: WikiSearchHit): { heading: string; text: string } | undefined {
+  const node = graph.pages.get(hit.page)
+  if (!node) return undefined
+  return node.parsed.sections.find((section) => section.heading.length > 0 && GOTCHA.test(section.heading))
+}
+
+/**
+ * Build a compact brief. The returned text is already capped to roughly
+ * `budgetTokens` using a 4 characters/token estimate.
+ */
+export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefResult> {
+  const limit = Math.max(1, Math.min(10, Math.floor(input.limit ?? 4)))
+  const budget = Math.max(250, Math.min(8_000, Math.floor(input.budgetTokens ?? 1_500)))
+  const paths = [...new Set((input.paths ?? []).map((value) => value.trim()).filter(Boolean))]
+  const tags = [...new Set((input.tags ?? []).map((value) => value.trim()).filter(Boolean))]
+  const query = input.query?.trim() ?? ""
+
+  const search = searchWiki(
+    input.graph,
+    { query, paths, tags, limit: Math.max(limit * 2, 8) },
+    { resolver: input.resolver, workspace: input.workspace },
+  )
+  const hits = search.hits.slice(0, limit)
+  const topIds = new Set(hits.map((hit) => hit.page))
+  const missingPaths = paths.filter((candidate) => {
+    const one = searchWiki(
+      input.graph,
+      { paths: [candidate], limit: 1 },
+      { resolver: input.resolver, workspace: input.workspace },
+    )
+    return one.hits.length === 0
+  })
+
+  const blocks: string[] = []
+  const stats = [
+    `${input.displayDir}`,
+    `${[...input.graph.pages.values()].filter((page) => page.isContent).length} content page(s)`,
+  ]
+  if (search.terms.length > 0) stats.push(`${search.terms.length} query term(s)`)
+  const drift = pageSetDrift(input.graph.wikiDir, input.canonicalDir)
+  if (drift) stats.push(`worktree page set: +${drift.localOnly}/-${drift.canonicalOnly} vs canonical`)
+  blocks.push(`## Wiki brief\n${stats.join(" | ")}`)
+
+  if (hits.length === 0) {
+    blocks.push(
+      search.catalog
+        ? "No pages matched. Use `wiki_search` with a topic or `wiki_ingest` to capture a durable finding."
+        : "No page matched this task. Capture a durable finding with `wiki_ingest` after the work.",
+    )
+  }
+
+  for (const hit of hits) {
+    const node = input.graph.pages.get(hit.page)
+    const lines = [
+      `### [[${hit.page}]] - ${hit.title}`,
+      `why: ${hit.why.join("; ")}`,
+      `reviewed: ${hit.lastReviewed ?? "unknown"}${hit.sourceRefs.length > 0 ? ` | refs: ${hit.sourceRefs.length}` : ""}`,
+    ]
+    if (hit.section.length > 0) lines.push(`#### ${hit.section}`)
+    lines.push(clip(hit.snippet, MAX_EXCERPT))
+
+    const extra = node ? bestExtraSection(input.graph, hit) : undefined
+    if (extra && extra.heading !== hit.section) {
+      lines.push(`#### ${extra.heading}\n${clip(extra.text, 280)}`)
+    }
+    blocks.push(lines.join("\n"))
+  }
+
+  const related = relatedPages(input.graph, hits, 6)
+  if (related.length > 0) blocks.push(`Related: ${related.map((id) => `[[${id}]]`).join(", ")}`)
+
+  if (missingPaths.length > 0) {
+    blocks.push(
+      `Coverage gap: no page references ${missingPaths.map((value) => `\`${value}\``).join(", ")}; consider \`wiki_ingest\`.`,
+    )
+  }
+
+  const health = [
+    `${input.graph.orphans.length} orphan(s)`,
+    `${input.graph.dangling.length} dangling link(s)`,
+    `${input.graph.uncataloged.length} uncataloged page(s)`,
+  ]
+  blocks.push(`Health: ${health.join(" | ")}`)
+
+  if (input.freshness === "top" && topIds.size > 0) {
+    try {
+      const stale = await computeStaleness(input.graph, input.workspace, {
+        resolver: input.resolver,
+        pageFilter: (id) => topIds.has(id),
+        maxCommits: 100,
+      })
+      const states = stale.pages.map((page) => `${page.id}: ${page.state}`)
+      if (states.length > 0) blocks.push(`Freshness: ${states.join(" | ")}`)
+    } catch {
+      blocks.push("Freshness: unavailable (git probe failed).")
+    }
+  }
+
+  // Keep the header and as many blocks as fit, then a short truncation note.
+  const kept: string[] = []
+  let used = 0
+  for (const block of blocks) {
+    const cost = tokens(block) + 1
+    if (kept.length > 0 && used + cost > budget) continue
+    kept.push(block)
+    used += cost
+  }
+  let text = kept.join("\n\n")
+  if (kept.length < blocks.length) text += "\n\n_(brief truncated to budget)_"
+
+  return { text, hits, missingPaths, tokens: tokens(text) }
+}

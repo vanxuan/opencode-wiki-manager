@@ -1,0 +1,49 @@
+{
+  "name": "opencode-wiki-manager",
+  "version": "0.3.0",
+  "description": "OpenCode 2 plugin for an agent-first, durable project wiki: path-aware recall, one-call capture, and deterministic health checks, stored as plain markdown.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vanxuan/opencode-wiki-manager.git"
+  },
+  "homepage": "https://github.com/vanxuan/opencode-wiki-manager#readme",
+  "bugs": {
+    "url": "https://github.com/vanxuan/opencode-wiki-manager/issues"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "wiki",
+    "knowledge-base",
+    "documentation",
+    "markdown"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.0.0 <3"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.3.2",
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

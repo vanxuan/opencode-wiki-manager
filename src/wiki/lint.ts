@@ -1,0 +1,336 @@
+/**
+ * Deterministic wiki health report: the computed half of `/wiki lint`.
+ *
+ * Everything here is machine-decidable (graph structure, frontmatter,
+ * git-versus-lastReviewed). Judgment checks (contradictions, missing concept
+ * pages) stay the agent's job and are listed as such in the report footer.
+ */
+import { findPage, getWikiGraph, type WikiGraph, type WikiGraphOptions } from "./graph.js"
+import { normalizePageId } from "./page-parse.js"
+import {
+  computeStaleness,
+  emptyStalenessResult,
+  formatPageStaleness,
+  stalenessCounts,
+  type StalenessResult,
+} from "./staleness.js"
+
+/** Options for a lint pass. */
+export interface WikiLintOptions extends WikiGraphOptions {
+  /** Max commits in the single git-log walk (staleness). Default 500. */
+  maxCommits?: number
+  /** Injected clock (tests). */
+  nowMs?: number
+  /** Canonical checkout, used to resolve `canonical:` and sibling roots. */
+  canonical?: string
+  /** Explicit logical root map for portable `sourceRefs`. */
+  sourceRoots?: Record<string, string>
+  /** Limit staleness/ref checks to one page (id or unique basename). */
+  page?: string
+  /** Limit staleness/ref checks to a directory prefix (for example `entities`). */
+  dir?: string
+  /** Observer for git failures; called once per repository. Must not throw. */
+  onWarn?: (message: string, details?: Record<string, unknown>) => void
+}
+
+/** The focus requested by a lint call, when narrowed to a page or directory. */
+export interface WikiLintFocus {
+  page?: string
+  dir?: string
+  /** Content pages that matched the focus. */
+  matched: number
+}
+
+/** The full deterministic health report for one wiki. */
+export interface WikiLintReport {
+  wikiDir: string
+  exists: boolean
+  pageCount: number
+  contentPages: number
+  truncated: boolean
+  orphans: string[]
+  dangling: WikiGraph["dangling"]
+  uncataloged: string[]
+  indexEntriesMissingFile: WikiGraph["indexEntriesMissingFile"]
+  pagesMissingFrontmatter: string[]
+  frontmatterIssues: { id: string; message: string }[]
+  /** Content pages with no sourceRefs; they can never go stale. */
+  emptyRefs: string[]
+  /** Pages whose refs are absolute paths, grouped with the offending refs. */
+  portability: { id: string; refs: string[] }[]
+  /** Pages containing U+FFFD replacement characters, with counts. */
+  encodingIssues: { id: string; count: number }[]
+  staleness: StalenessResult
+  /** Present when `page` or `dir` narrowed the ref checks. */
+  focus?: WikiLintFocus
+  /** Total deterministic findings (a page can carry several). */
+  findingCount: number
+}
+
+/** Run the deterministic lint pass. */
+export async function lintWiki(
+  wikiDir: string,
+  cwd: string,
+  options: WikiLintOptions = {},
+): Promise<WikiLintReport> {
+  const graph = getWikiGraph(wikiDir, {
+    maxPages: options.maxPages,
+    ...(options.onTrace ? { onTrace: options.onTrace } : {}),
+  })
+  const focusRequested = Boolean(options.page || options.dir)
+  const focusPage = options.page ? findPage(graph, options.page) : undefined
+  const dirPrefix = options.dir ? normalizePageId(options.dir) : undefined
+  const inFocus = (id: string): boolean => {
+    if (options.page) return focusPage !== undefined && id === focusPage.id
+    if (dirPrefix) return id === dirPrefix || id.startsWith(`${dirPrefix}/`)
+    return true
+  }
+
+  if (!graph.exists) {
+    return {
+      wikiDir,
+      exists: false,
+      pageCount: 0,
+      contentPages: 0,
+      truncated: false,
+      orphans: [],
+      dangling: [],
+      uncataloged: [],
+      indexEntriesMissingFile: [],
+      pagesMissingFrontmatter: [],
+      frontmatterIssues: [],
+      emptyRefs: [],
+      portability: [],
+      encodingIssues: [],
+      staleness: emptyStalenessResult(),
+      ...(focusRequested
+        ? {
+            focus: {
+              ...(options.page ? { page: options.page } : {}),
+              ...(options.dir ? { dir: options.dir } : {}),
+              matched: 0,
+            },
+          }
+        : {}),
+      findingCount: 0,
+    }
+  }
+
+  const staleness = await computeStaleness(graph, cwd, {
+    maxCommits: options.maxCommits,
+    nowMs: options.nowMs,
+    ...(options.canonical ? { canonical: options.canonical } : {}),
+    ...(options.sourceRoots ? { sourceRoots: options.sourceRoots } : {}),
+    ...(focusRequested ? { pageFilter: inFocus } : {}),
+    ...(options.onWarn ? { onWarn: options.onWarn } : {}),
+  })
+  const counts = stalenessCounts(staleness)
+  const contentPages = [...graph.pages.values()].filter((page) => page.isContent).length
+  const focusedContent = [...graph.pages.values()].filter(
+    (page) => page.isContent && inFocus(page.id),
+  )
+  const emptyRefs = focusedContent
+    .filter((page) => page.parsed.frontmatter.sourceRefs.length === 0)
+    .map((page) => page.id)
+    .sort()
+  const portability = staleness.pages
+    .map((page) => ({
+      id: page.id,
+      refs: page.refs.filter((ref) => !ref.portable).map((ref) => ref.ref),
+    }))
+    .filter((entry) => entry.refs.length > 0)
+  const encodingIssues = focusedContent
+    .filter((page) => page.parsed.replacementChars > 0)
+    .map((page) => ({ id: page.id, count: page.parsed.replacementChars }))
+    .sort((left, right) => left.id.localeCompare(right.id))
+  const findingCount =
+    graph.orphans.length +
+    graph.dangling.length +
+    graph.uncataloged.length +
+    graph.pagesMissingFrontmatter.length +
+    graph.frontmatterIssues.length +
+    counts.stale +
+    counts["missing-refs"] +
+    counts["unresolved-refs"] +
+    counts["unverified-refs"] +
+    emptyRefs.length +
+    encodingIssues.length
+
+  return {
+    wikiDir,
+    exists: true,
+    pageCount: graph.pageCount,
+    contentPages,
+    truncated: graph.truncated,
+    orphans: graph.orphans,
+    dangling: graph.dangling,
+    uncataloged: graph.uncataloged,
+    indexEntriesMissingFile: graph.indexEntriesMissingFile,
+    pagesMissingFrontmatter: graph.pagesMissingFrontmatter,
+    frontmatterIssues: graph.frontmatterIssues,
+    emptyRefs,
+    portability,
+    encodingIssues,
+    staleness,
+    ...(focusRequested
+      ? {
+          focus: {
+            ...(options.page ? { page: options.page } : {}),
+            ...(options.dir ? { dir: options.dir } : {}),
+            matched: focusedContent.length,
+          },
+        }
+      : {}),
+    findingCount,
+  }
+}
+
+/** Cap list rendering so the report stays token-lean. */
+function cappedList(items: string[], cap: number): string {
+  const shown = items
+    .slice(0, cap)
+    .map((item) => `\`${item}\``)
+    .join(", ")
+  return items.length > cap ? `${shown} (+${items.length - cap} more)` : shown
+}
+
+/** Render a lint report as compact markdown (agent or tool output). */
+export function formatLintReport(report: WikiLintReport, cap = 25): string {
+  if (!report.exists) {
+    return `No wiki at \`${report.wikiDir}\`. Run \`/wiki seed\` to generate the initial pages.`
+  }
+
+  const lines: string[] = []
+  lines.push(
+    `**Wiki lint** - ${report.pageCount} pages (${report.contentPages} content)` +
+      (report.truncated ? " _(scan hit the page cap)_" : ""),
+  )
+  if (report.focus) {
+    const target = report.focus.page
+      ? `page \`${report.focus.page}\``
+      : report.focus.dir
+        ? `directory \`${report.focus.dir}\``
+        : "focused pages"
+    lines.push(`_Focus: ${target} - ${report.focus.matched} content page(s) checked for refs._`)
+  }
+  lines.push(
+    `Deterministic findings: **${report.findingCount}**` +
+      (report.portability.length > 0
+        ? ` | portability warnings: **${report.portability.length}**`
+        : ""),
+  )
+  lines.push("")
+
+  const stalePages = report.staleness.pages.filter((page) => page.state === "stale")
+  const missingPages = report.staleness.pages.filter((page) => page.state === "missing-refs")
+  const unresolvedPages = report.staleness.pages.filter((page) => page.state === "unresolved-refs")
+  const unverifiedPages = report.staleness.pages.filter(
+    (page) => page.state === "unverified-refs",
+  )
+  const unknownPages = report.staleness.pages.filter((page) => page.state === "unknown")
+
+  lines.push(
+    `- **Stale pages** (sourceRefs changed after lastReviewed): ${stalePages.length}`,
+  )
+  for (const page of stalePages.slice(0, cap)) lines.push(...formatPageStaleness(page))
+  if (stalePages.length > cap) lines.push(`    _(+${stalePages.length - cap} more pages)_`)
+
+  lines.push(`- **Dead sourceRefs** (file no longer exists): ${missingPages.length}`)
+  for (const page of missingPages.slice(0, cap)) lines.push(...formatPageStaleness(page))
+
+  lines.push(
+    `- **Unresolved sourceRefs** (no root mapping on this machine): ${unresolvedPages.length}`,
+  )
+  for (const page of unresolvedPages.slice(0, cap)) lines.push(...formatPageStaleness(page))
+
+  lines.push(
+    `- **Unverified sourceRefs** (git could not confirm freshness): ${unverifiedPages.length}`,
+  )
+  for (const page of unverifiedPages.slice(0, cap)) lines.push(...formatPageStaleness(page))
+  if (unverifiedPages.length > cap) {
+    lines.push(`    _(+${unverifiedPages.length - cap} more pages)_`)
+  }
+
+  lines.push(
+    `- **Content pages with no sourceRefs** (cannot go stale): ${report.emptyRefs.length}`,
+  )
+  if (report.emptyRefs.length > 0) lines.push(`    ${cappedList(report.emptyRefs, cap)}`)
+
+  lines.push(
+    `- **Pages missing lastReviewed** (cannot judge staleness): ${unknownPages.length}`,
+  )
+  if (unknownPages.length > 0) {
+    lines.push(`    ${cappedList(unknownPages.map((page) => page.id), cap)}`)
+  }
+
+  if (report.portability.length > 0) {
+    lines.push(
+      `- **Non-portable sourceRefs** (absolute paths; rewrite as \`root:path\`): ${report.portability.length}`,
+    )
+    for (const entry of report.portability.slice(0, cap)) {
+      lines.push(`    \`${entry.id}\`: ${entry.refs.join(", ")}`)
+    }
+    if (report.portability.length > cap) {
+      lines.push(`    _(+${report.portability.length - cap} more pages)_`)
+    }
+  }
+
+  lines.push(`- **Encoding damage** (U+FFFD replacement characters): ${report.encodingIssues.length}`)
+  for (const entry of report.encodingIssues.slice(0, cap)) {
+    lines.push(`    \`${entry.id}\`: ${entry.count}`)
+  }
+  if (report.encodingIssues.length > cap) {
+    lines.push(`    _(+${report.encodingIssues.length - cap} more pages)_`)
+  }
+
+  lines.push(`- **Orphans** (no inbound link from a content page): ${report.orphans.length}`)
+  if (report.orphans.length > 0) lines.push(`    ${cappedList(report.orphans, cap)}`)
+
+  lines.push(`- **Dangling links** (resolve to no page): ${report.dangling.length}`)
+  for (const dangling of report.dangling.slice(0, cap)) {
+    lines.push(`    \`${dangling.fromId}\` -> [[${dangling.raw}]]`)
+  }
+  if (report.dangling.length > cap) {
+    lines.push(`    _(+${report.dangling.length - cap} more)_`)
+  }
+
+  lines.push(
+    `- **Uncataloged** (content page not linked from index.md): ${report.uncataloged.length}`,
+  )
+  if (report.uncataloged.length > 0) {
+    lines.push(`    ${cappedList(report.uncataloged, cap)}`)
+  }
+
+  if (report.indexEntriesMissingFile.length > 0) {
+    lines.push(`- **index.md entries with no file**: ${report.indexEntriesMissingFile.length}`)
+    for (const dangling of report.indexEntriesMissingFile.slice(0, cap)) {
+      lines.push(`    index.md -> [[${dangling.raw}]]`)
+    }
+  }
+
+  lines.push(`- **Pages without frontmatter**: ${report.pagesMissingFrontmatter.length}`)
+  if (report.pagesMissingFrontmatter.length > 0) {
+    lines.push(`    ${cappedList(report.pagesMissingFrontmatter, cap)}`)
+  }
+
+  if (report.frontmatterIssues.length > 0) {
+    lines.push(`- **Frontmatter issues**: ${report.frontmatterIssues.length}`)
+    for (const issue of report.frontmatterIssues.slice(0, cap)) {
+      lines.push(`    \`${issue.id}\`: ${issue.message}`)
+    }
+  }
+
+  for (const note of report.staleness.notes) lines.push(`_Note:_ ${note}`)
+
+  lines.push("")
+  lines.push(
+    "_Judgment checks the tool cannot compute: contradictions between pages, concepts mentioned in 3+ pages without their own page, and pages that lost their reason to exist._",
+  )
+
+  return lines.join("\n")
+}
+
+/** JSON-safe plain object of a report. */
+export function lintReportToJson(report: WikiLintReport): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(report)) as Record<string, unknown>
+}

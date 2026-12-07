@@ -1,0 +1,221 @@
+import assert from "node:assert/strict"
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import * as path from "node:path"
+import test from "node:test"
+import { parseWikiPage } from "../src/wiki/page-parse.js"
+import {
+  appendLogContent,
+  pageRevision,
+  updateIndexContent,
+  validatePageId,
+  WikiWriteError,
+  writeWikiPage,
+} from "../src/wiki/write.js"
+
+function makeWiki(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "wiki-write-"))
+  mkdirSync(path.join(dir, "concepts"), { recursive: true })
+  writeFileSync(
+    path.join(dir, "index.md"),
+    [
+      "---",
+      "title: Wiki index",
+      "tags: [index]",
+      "sourceRefs: []",
+      "lastReviewed: 2026-01-01",
+      "---",
+      "# Wiki index",
+      "",
+      "## Concepts",
+      "",
+      "- [[wiki/concepts/existing]] - Existing page.",
+      "",
+    ].join("\n"),
+    "utf8",
+  )
+  writeFileSync(path.join(dir, "log.md"), "# Wiki log\n", "utf8")
+  writeFileSync(
+    path.join(dir, "concepts/existing.md"),
+    [
+      "---",
+      "title: Existing",
+      "tags: [wiki]",
+      "sourceRefs: [workspace:src/existing.ts]",
+      "lastReviewed: 2026-01-02",
+      "---",
+      "# Existing",
+      "",
+      "Body.",
+      "",
+    ].join("\n"),
+    "utf8",
+  )
+  return dir
+}
+
+const read = (dir: string, relative: string) => readFileSync(path.join(dir, relative), "utf8")
+
+test("writeWikiPage creates a page, index entry, and log entry", () => {
+  const dir = makeWiki()
+  const result = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/new",
+    title: "New page",
+    summary: "A new concept.",
+    tags: ["wiki", "test"],
+    sourceRefs: ["workspace:src/new.ts"],
+    body: "## Context\n\nSee [[concepts/existing]].",
+    knownPages: new Set(["concepts/existing"]),
+    today: "2026-12-07",
+  })
+
+  assert.equal(result.action, "created")
+  assert.equal(result.index, "inserted")
+  assert.equal(result.log, "appended")
+  const page = read(dir, "concepts/new.md")
+  assert.match(page, /^---\ntitle: "?New page"?\ntags: \[wiki, test\]/m)
+  assert.match(page, /sourceRefs: \["workspace:src\/new.ts"\]/)
+  assert.match(page, /lastReviewed: 2026-12-07/)
+  assert.match(page, /^# New page/m)
+  assert.match(read(dir, "index.md"), /\[\[wiki\/concepts\/new\]\] - A new concept\./)
+  assert.match(read(dir, "log.md"), /## \[2026-12-07\] ingest \| New page/)
+})
+
+test("updating a page preserves omitted metadata and the review date", () => {
+  const dir = makeWiki()
+  const result = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/existing",
+    body: "## New body\n\nMore.",
+    today: "2026-12-07",
+  })
+
+  assert.equal(result.action, "updated")
+  const page = read(dir, "concepts/existing.md")
+  assert.match(page, /title: Existing/)
+  assert.match(page, /tags: \[wiki\]/)
+  assert.match(page, /lastReviewed: 2026-01-02/)
+  assert.match(page, /## New body/)
+})
+
+test("reviewed true and an explicit date update lastReviewed", () => {
+  const dir = makeWiki()
+  writeWikiPage({ wikiDir: dir, page: "concepts/existing", body: "Reviewed.", reviewed: true, today: "2026-12-07" })
+  assert.match(read(dir, "concepts/existing.md"), /lastReviewed: 2026-12-07/)
+
+  writeWikiPage({ wikiDir: dir, page: "concepts/existing", body: "Dated.", reviewed: "2026-11-30", today: "2026-12-07" })
+  assert.match(read(dir, "concepts/existing.md"), /lastReviewed: 2026-11-30/)
+})
+
+test("expectedRev mismatch writes nothing", () => {
+  const dir = makeWiki()
+  const before = read(dir, "concepts/existing.md")
+  const beforeIndex = read(dir, "index.md")
+  assert.throws(
+    () => writeWikiPage({ wikiDir: dir, page: "concepts/existing", body: "Conflict.", expectedRev: "000000000000" }),
+    (error: unknown) => error instanceof WikiWriteError && error.code === "conflict",
+  )
+  assert.equal(read(dir, "concepts/existing.md"), before)
+  assert.equal(read(dir, "index.md"), beforeIndex)
+})
+
+test("expectedRev accepts the current revision", () => {
+  const dir = makeWiki()
+  const rev = pageRevision(read(dir, "concepts/existing.md"))
+  const result = writeWikiPage({ wikiDir: dir, page: "concepts/existing", body: "Updated.", expectedRev: rev })
+  assert.equal(result.action, "updated")
+})
+
+test("dryRun validates without writing", () => {
+  const dir = makeWiki()
+  const before = read(dir, "index.md")
+  const result = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/dry",
+    title: "Dry",
+    body: "Dry run.",
+    dryRun: true,
+  })
+  assert.equal(result.dryRun, true)
+  assert.equal(result.action, "created")
+  assert.equal(read(dir, "index.md"), before)
+  assert.throws(() => read(dir, "concepts/dry.md"))
+})
+
+test("invalid ids, absolute refs, encoding damage, and dangling links are rejected", () => {
+  const dir = makeWiki()
+  assert.throws(() => validatePageId("../escape"), WikiWriteError)
+  assert.throws(() => validatePageId("index"), WikiWriteError)
+  assert.throws(() => validatePageId("log"), WikiWriteError)
+  assert.throws(
+    () => writeWikiPage({ wikiDir: dir, page: "concepts/bad", title: "Bad", sourceRefs: ["C:\\tmp\\x.ts"], body: "x" }),
+    (error: unknown) => error instanceof WikiWriteError && error.code === "unsafe-ref",
+  )
+  assert.throws(
+    () => writeWikiPage({ wikiDir: dir, page: "concepts/bad", title: "Bad", body: "broken \uFFFD", knownPages: new Set() }),
+    (error: unknown) => error instanceof WikiWriteError && error.code === "encoding",
+  )
+  assert.throws(
+    () => writeWikiPage({ wikiDir: dir, page: "concepts/bad", title: "Bad", body: "[[concepts/missing]]", knownPages: new Set() }),
+    (error: unknown) => error instanceof WikiWriteError && error.code === "dangling-link",
+  )
+})
+
+test("allowDangling records a warning instead of failing", () => {
+  const dir = makeWiki()
+  const result = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/bad",
+    title: "Bad",
+    body: "[[concepts/missing]]",
+    allowDangling: true,
+    knownPages: new Set(),
+  })
+  assert.equal(result.action, "created")
+  assert.ok(result.warnings.some((warning) => warning.includes("concepts/missing")))
+})
+
+test("append mode keeps existing content", () => {
+  const dir = makeWiki()
+  writeWikiPage({ wikiDir: dir, page: "concepts/existing", body: "## Added\n\nMore.", mode: "append" })
+  const page = read(dir, "concepts/existing.md")
+  assert.match(page, /Body\./)
+  assert.match(page, /## Added/)
+})
+
+test("updateIndexContent inserts under the matching directory heading and updates existing lines", () => {
+  const index = "# Wiki\n\n## Concepts\n\n- [[wiki/concepts/a]] - A.\n\n## Entities\n\n- [[wiki/entities/b]] - B.\n"
+  const inserted = updateIndexContent(index, { page: "concepts/c", summary: "C." })
+  assert.equal(inserted.action, "inserted")
+  assert.match(inserted.content, /- \[\[wiki\/concepts\/a\]\] - A\.\n- \[\[wiki\/concepts\/c\]\] - C\./)
+
+  const updated = updateIndexContent(inserted.content, { page: "concepts/a", summary: "A2." })
+  assert.equal(updated.action, "updated")
+  assert.match(updated.content, /- \[\[wiki\/concepts\/a\]\] - A2\./)
+
+  const emDash = updateIndexContent("- [[wiki/concepts/a]] — Old summary.\n", { page: "concepts/a", summary: "New." })
+  assert.equal(emDash.action, "updated")
+  assert.match(emDash.content, /- \[\[wiki\/concepts\/a\]\] - New\./)
+})
+
+test("appendLogContent appends one heading and its bullets", () => {
+  const output = appendLogContent("# Wiki log\n", {
+    date: "2026-12-07",
+    op: "fix",
+    title: "A fix",
+    details: ["First.", "Second."],
+  })
+  assert.match(output, /## \[2026-12-07\] fix \| A fix/)
+  assert.match(output, /- First\./)
+  assert.match(output, /- Second\./)
+})
+
+test("written pages parse with the expected frontmatter and no encoding damage", () => {
+  const dir = makeWiki()
+  writeWikiPage({ wikiDir: dir, page: "concepts/parsed", title: "Parsed", body: "Text." })
+  const parsed = parseWikiPage(read(dir, "concepts/parsed.md"))
+  assert.equal(parsed.frontmatter.title, "Parsed")
+  assert.equal(parsed.replacementChars, 0)
+  assert.ok(parsed.sections.some((section) => section.heading === "Parsed"))
+})

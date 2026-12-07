@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "directory": ".opencode/wiki",
+  "tools": true,
+  "maxPages": 500,
+  "role": "auto",
+  "protocol": "minimal",
+  "writes": "auto",
+  "contextBudgetTokens": 1500,
+  "logLevel": "info",
+  "logFile": "/tmp/wiki-manager.log"
+}

@@ -1,0 +1,12 @@
+opencode-wiki-manager
+=====================
+
+Portions of `src/wiki/` (wiki page parsing, link graph, staleness checks, and
+lint reporting) are adapted from OpenCodeRAG:
+
+  https://github.com/MrDoe/OpenCodeRAG
+
+Copyright (c) 2026 Christoph Döllinger
+
+OpenCodeRAG is licensed under the MIT License. The full MIT text is reproduced
+in this repository's LICENSE file.
