@@ -203,12 +203,14 @@ export function createSourceResolver(options: SourceResolverOptions): SourceReso
       const absPath = path.resolve(dir, parsed.rel)
       const rel = path.relative(dir, absPath)
       if (rel.startsWith("..") || path.isAbsolute(rel)) {
+        // The syntax is portable, but the resolved path is not: a ref that
+        // escapes its logical root must be rejected by the write validator.
         return {
           raw: ref,
           kind: "logical",
           root: name,
           rel: parsed.rel,
-          portable: true,
+          portable: false,
           unresolved: `path escapes the "${name}" root`,
         }
       }

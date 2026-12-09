@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import * as path from "node:path"
 import test from "node:test"
 import { parseWikiPage } from "../src/wiki/page-parse.js"
+import { createSourceResolver } from "../src/wiki/source-refs.js"
 import {
   appendLogContent,
   pageRevision,
@@ -159,6 +160,24 @@ test("invalid ids, absolute refs, encoding damage, and dangling links are reject
   assert.throws(
     () => writeWikiPage({ wikiDir: dir, page: "concepts/bad", title: "Bad", body: "[[concepts/missing]]", knownPages: new Set() }),
     (error: unknown) => error instanceof WikiWriteError && error.code === "dangling-link",
+  )
+})
+
+test("a logical sourceRef that escapes its root is rejected", () => {
+  const dir = makeWiki()
+  const workspace = mkdtempSync(path.join(tmpdir(), "wiki-write-root-"))
+  const resolver = createSourceResolver({ workspace, canonical: workspace })
+  assert.throws(
+    () =>
+      writeWikiPage({
+        wikiDir: dir,
+        page: "concepts/escape",
+        title: "Escape",
+        sourceRefs: ["workspace:../outside.ts"],
+        body: "Escaping ref.",
+        resolver,
+      }),
+    (error: unknown) => error instanceof WikiWriteError && error.code === "unsafe-ref",
   )
 })
 

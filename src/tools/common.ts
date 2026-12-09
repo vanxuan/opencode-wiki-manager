@@ -113,7 +113,9 @@ export function withDebug(config: WikiToolsConfig, tool: ToolInfo): ToolInfo {
         })
         return result
       } catch (error) {
-        logger.debug("tool failed", {
+        // A thrown tool failure is not ordinary debug noise: warn keeps it in
+        // the log at the default error/info levels used in production.
+        logger.warn("tool failed", {
           tool: tool.name,
           sessionID: context.sessionID,
           durationMs: Date.now() - startedAt,

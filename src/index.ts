@@ -442,7 +442,7 @@ export default Plugin.define({
       durationMs: Date.now() - startedAt,
       projectID,
       directory: workspace,
-      canonical,
+      isCanonical: canonical,
       wiki: displayDir,
       wikiExternal: external,
       wikiTools: options.tools,

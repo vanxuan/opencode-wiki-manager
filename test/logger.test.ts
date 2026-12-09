@@ -4,6 +4,8 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { test } from "node:test"
 import { fileLogger, flushLogs, withContext } from "../src/logger.js"
+import type { Logger } from "../src/types.js"
+import { withDebug, type WikiToolsConfig } from "../src/tools/common.js"
 
 test("file logger merges context, emits valid JSONL, and rotates", async (t) => {
   const root = mkdtempSync(path.join(os.tmpdir(), "wiki-manager-logger-"))
@@ -35,4 +37,29 @@ test("file logger merges context, emits valid JSONL, and rotates", async (t) => 
       assert.match(String(parsed.ts), /^\d{4}-\d{2}-\d{2}T/)
     }
   }
+})
+
+test("the debug wrapper reports thrown tool failures as warnings", async () => {
+  const events: { level: string; message: string; details?: Record<string, unknown> }[] = []
+  const logger: Logger = {
+    debug: (message, details) => events.push({ level: "debug", message, details }),
+    info: (message, details) => events.push({ level: "info", message, details }),
+    warn: (message, details) => events.push({ level: "warn", message, details }),
+    error: (message, details) => events.push({ level: "error", message, details }),
+  }
+  const config = { wikiDir: "", workspace: "", displayDir: "", maxPages: 10, logger } as WikiToolsConfig
+  const tool = withDebug(config, {
+    name: "boom",
+    description: "Fails on purpose.",
+    input: { type: "object", properties: {} },
+    async execute() {
+      throw new Error("kaboom")
+    },
+  })
+
+  await assert.rejects(tool.execute({}, { sessionID: "ses_test" }), /kaboom/)
+  assert.equal(events.length, 1)
+  assert.equal(events[0]?.level, "warn")
+  assert.equal(events[0]?.message, "tool failed")
+  assert.match(String(events[0]?.details?.error), /kaboom/)
 })

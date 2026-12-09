@@ -403,6 +403,7 @@ test("cleanup logs a disabled event with registration count and lifetime", async
   const enabled = lines.find((line) => line.message === "enabled")
   const disabled = lines.find((line) => line.message === "disabled")
   assert.equal(enabled?.version, PLUGIN_VERSION)
+  assert.equal(enabled?.isCanonical, true)
   assert.equal(typeof enabled?.durationMs, "number")
   assert.equal(disabled?.registrations, 10)
   assert.equal(typeof disabled?.lifetimeMs, "number")

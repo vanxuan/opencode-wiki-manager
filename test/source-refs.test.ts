@@ -73,6 +73,7 @@ test("resolver maps workspace, canonical, explicit, and discovered roots", (t) =
 
   const escape = resolver.resolve("workspace:../outside.ts")
   assert.equal(escape.absPath, undefined)
+  assert.equal(escape.portable, false)
   assert.match(escape.unresolved ?? "", /escapes/)
 
   assert.deepEqual(resolver.knownRoots(), ["canonical", "explicit", "workspace"])

@@ -116,7 +116,7 @@ The plugin always reads `.opencode/wiki-manager.json` from `ctx.location.project
 | `directory` | string | `".opencode/wiki"` | Wiki root, relative to the current checkout; absolute and `~/...` paths are accepted. A relative path gives each worktree its own copy. |
 | `tools` | boolean | `true` | Register the wiki tools. `false` keeps the protocol and `/wiki` only. |
 | `maxPages` | integer | `500` | Page cap for graph, status, lint, search, and sync scans. |
-| `role` | string | `"auto"` | `auto`, `shared`, `isolated`, `writer`, `reader`, or `external`. |
+| `role` | string | `"auto"` | `auto`, `writer`, `reader`, or `isolated`; `shared` and `external` are derived from the checkout and wiki location. |
 | `protocol` | string | `"minimal"` | Injected text size: `minimal`, `compact`, or `full`. |
 | `writes` | string | `"auto"` | `auto`/`on` register `wiki_ingest` outside `reader`; `off` keeps every tool read-only. |
 | `contextBudgetTokens` | integer | `1500` | Default `wiki_context` budget, 250-8000; per-call `budgetTokens` overrides it. |
@@ -210,7 +210,7 @@ Cost is dominated by git: one bounded `git log` walk per repository, then a work
 
 ## Diagnostics
 
-`logLevel: "debug"` emits JSONL events: `resolved` (plugin version, settings source, `gitCache` availability), `enabled` (role, protocol, writes, tool count), `context hook` (one line per session per setup), `tool` (session id, duration, graph-cache fields, and bounded counts; never page text), `graph scan` (cache hit/miss and duration), and `command`. Lint tool lines add `missingRefs`/`unverifiedRefs` (ref counts, alongside the page counts) and `gitSlow`; `gitCached` includes durable hits after a reload. `wiki_status` tool lines expose `graphCached`/`graphMs`. `logMaxBytes` rotates to `.1`; `logFindingIds` adds page ids to finding metadata.
+`logLevel: "debug"` emits JSONL events: `resolved` (plugin version, settings source, `gitCache` availability), `enabled` (role, protocol, writes, tool count, `isCanonical`), `context hook` (one line per session per setup), `tool` (session id, duration, graph-cache fields, and bounded counts; never page text), `graph scan` (cache hit/miss and duration), and `command`. A thrown tool failure is a `warn` line with the tool, session, duration, and error. Lint tool lines add `missingRefs`/`unverifiedRefs` (ref counts, alongside the page counts) and `gitSlow`; `gitCached` includes durable hits after a reload. `wiki_status` tool lines expose `graphCached`/`graphMs`. `logMaxBytes` rotates to `.1`; `logFindingIds` adds page ids to finding metadata.
 
 ## Local development
 
