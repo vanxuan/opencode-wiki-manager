@@ -5,7 +5,7 @@
 import { readFileSync, realpathSync } from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { getWikiGraph } from "./graph.js"
+import { getWikiGraph, type WikiGraphTrace } from "./graph.js"
 import type { WikiContentComparison } from "./sync.js"
 
 /** Structural status of one wiki. */
@@ -54,6 +54,8 @@ export interface WikiStatusOptions {
   staleDays?: number
   /** Injected clock (tests). */
   nowMs?: number
+  /** Observer for the graph cache/timing (diagnostics). */
+  onTrace?: (trace: WikiGraphTrace) => void
 }
 
 /** Read the latest `## ...` heading from log.md without walking git. */
@@ -82,7 +84,10 @@ export function inspectWiki(
   maxPages?: number,
   options: WikiStatusOptions = {},
 ): WikiStatusReport {
-  const graph = getWikiGraph(wikiDir, { maxPages })
+  const graph = getWikiGraph(wikiDir, {
+    maxPages,
+    ...(options.onTrace ? { onTrace: options.onTrace } : {}),
+  })
   if (!graph.exists) {
     return {
       wikiDir,

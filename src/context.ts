@@ -70,6 +70,12 @@ export interface CommandEditor {
 
 export interface PluginContext {
   options?: unknown
+  /** Durable JSON storage scoped to this plugin; optional on older hosts. */
+  storage?: {
+    get(key: string): Promise<unknown>
+    set(key: string, value: unknown): Promise<void>
+    remove?(key: string): Promise<void>
+  }
   location: {
     directory: string
     project: { id: string; canonical: string }

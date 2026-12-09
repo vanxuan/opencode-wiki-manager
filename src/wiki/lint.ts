@@ -6,6 +6,7 @@
  * pages) stay the agent's job and are listed as such in the report footer.
  */
 import { findPage, getWikiGraph, type WikiGraph, type WikiGraphOptions } from "./graph.js"
+import type { GitWalkCache } from "./git.js"
 import { normalizePageId } from "./page-parse.js"
 import {
   computeStaleness,
@@ -31,6 +32,8 @@ export interface WikiLintOptions extends WikiGraphOptions {
   dir?: string
   /** Observer for git failures; called once per repository. Must not throw. */
   onWarn?: (message: string, details?: Record<string, unknown>) => void
+  /** Durable history-walk cache; survives plugin reloads when the host supplies storage. */
+  gitCache?: GitWalkCache
 }
 
 /** The focus requested by a lint call, when narrowed to a page or directory. */
@@ -123,6 +126,7 @@ export async function lintWiki(
     ...(options.sourceRoots ? { sourceRoots: options.sourceRoots } : {}),
     ...(focusRequested ? { pageFilter: inFocus } : {}),
     ...(options.onWarn ? { onWarn: options.onWarn } : {}),
+    ...(options.gitCache ? { gitCache: options.gitCache } : {}),
   })
   const counts = stalenessCounts(staleness)
   const contentPages = [...graph.pages.values()].filter((page) => page.isContent).length

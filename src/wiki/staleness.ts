@@ -16,10 +16,13 @@
 import { existsSync, realpathSync, statSync } from "node:fs"
 import * as path from "node:path"
 import {
+  GIT_HISTORY_TIMEOUT_MS,
+  GIT_SLOW_WALK_MS,
   getFileTouchTimestamps,
   getRepoRoot,
   getWorkingTreeChanges,
   type FileTouchTimestamps,
+  type GitWalkCache,
 } from "./git.js"
 import type { WikiGraph } from "./graph.js"
 import { createSourceResolver, type SourceResolver } from "./source-refs.js"
@@ -75,6 +78,11 @@ export interface GitWalkRepo {
   /** Working-tree scan time. */
   dirtyMs: number
   cached: boolean
+  /**
+   * True when the underlying history walk took at least {@link GIT_SLOW_WALK_MS}
+   * (also set on a cache hit, where the original walk was slow).
+   */
+  slow: boolean
   truncated: boolean
   failed: boolean
   error?: string
@@ -90,6 +98,8 @@ export interface GitWalkSummary {
   failed: number
   truncated: number
   cached: number
+  /** Number of history walks that took at least {@link GIT_SLOW_WALK_MS}. */
+  slow: number
 }
 
 /** Options for the staleness pass. */
@@ -108,6 +118,8 @@ export interface StalenessOptions {
   pageFilter?: (id: string) => boolean
   /** Observer for git failures; called once per repository. Must not throw. */
   onWarn?: (message: string, details?: Record<string, unknown>) => void
+  /** Durable history-walk cache; survives plugin reloads when the host supplies storage. */
+  gitCache?: GitWalkCache
 }
 
 /** Result of a staleness pass over a wiki graph. */
@@ -125,7 +137,7 @@ export function emptyStalenessResult(): StalenessResult {
   return {
     pages: [],
     notes: [],
-    git: { durationMs: 0, gitMs: 0, repos: [], failed: 0, truncated: 0, cached: 0 },
+    git: { durationMs: 0, gitMs: 0, repos: [], failed: 0, truncated: 0, cached: 0, slow: 0 },
   }
 }
 
@@ -142,6 +154,61 @@ function canonicalPath(value: string): string {
   }
 }
 
+/** Whether a repo-relative path is the prefix itself or lives under it. */
+function underDirectory(file: string, prefix: string): boolean {
+  if (prefix.length === 0) return true
+  return file === prefix || file.startsWith(`${prefix}/`)
+}
+
+/**
+ * Newest touch for a file ref (exact match) or a directory ref (any file under
+ * it). `git log --name-only` lists files, never directory entries, so a
+ * directory must be expanded over the walked path map.
+ */
+function newestTouch(
+  timestamps: Map<string, number> | null,
+  repoRel: string,
+  directory: boolean,
+): number | undefined {
+  if (!timestamps) return undefined
+  if (!directory) return timestamps.get(repoRel)
+  let newest: number | undefined
+  for (const [file, timestamp] of timestamps) {
+    if (underDirectory(file, repoRel) && (newest === undefined || timestamp > newest)) {
+      newest = timestamp
+    }
+  }
+  return newest
+}
+
+/**
+ * Whether a working-tree change touches a file ref or anything under a
+ * directory ref. A directory ref always runs the dirty scan, so its changes are
+ * filtered by mtime: an untracked file older than the review cutoff does not
+ * make the page dirty.
+ */
+function isDirty(
+  changed: Set<string>,
+  repoRel: string,
+  directory: boolean,
+  cutoff: number | undefined,
+  repoRoot: string,
+): boolean {
+  if (!directory) return changed.has(repoRel)
+  for (const file of changed) {
+    if (!underDirectory(file, repoRel)) continue
+    if (cutoff === undefined) return true
+    try {
+      const mtimeSec = Math.floor(statSync(path.join(repoRoot, ...file.split("/"))).mtimeMs / 1000)
+      if (mtimeSec > cutoff) return true
+    } catch {
+      // A deleted file has no mtime; treat the deletion as a change.
+      return true
+    }
+  }
+  return false
+}
+
 interface RepoContext {
   touches: Map<string, number> | null
   dirty: Set<string>
@@ -151,6 +218,7 @@ interface RepoContext {
   truncated: boolean
   failed: boolean
   cached: boolean
+  slow: boolean
   commits: number
   walkMs: number
   dirtyMs: number
@@ -269,7 +337,9 @@ export async function computeStaleness(
   }
 
   async function loadRepoContext(root: string): Promise<RepoContext> {
-    const log: FileTouchTimestamps = await getFileTouchTimestamps(root, sinceIso, maxCommits)
+    const log: FileTouchTimestamps = await getFileTouchTimestamps(root, sinceIso, maxCommits, {
+      ...(options.gitCache ? { cache: options.gitCache } : {}),
+    })
     if (!log.ok) {
       options.onWarn?.("git history walk failed", {
         repo: root,
@@ -292,6 +362,7 @@ export async function computeStaleness(
       truncated: log.truncated,
       failed: !log.ok,
       cached: log.cached,
+      slow: log.slow,
       commits: log.commitCount,
       walkMs: log.durationMs,
       dirtyMs: 0,
@@ -382,8 +453,11 @@ export async function computeStaleness(
 
         const absRef = resolved.absPath
         let mtimeMs: number | undefined
+        let isDirectory = false
         try {
-          mtimeMs = statSync(absRef).mtimeMs
+          const stats = statSync(absRef)
+          mtimeMs = stats.mtimeMs
+          isDirectory = stats.isDirectory()
         } catch {
           mtimeMs = undefined
         }
@@ -399,13 +473,16 @@ export async function computeStaleness(
         }
         const mtimeSec = Math.floor(mtimeMs / 1000)
 
-        // A working-tree scan can only change the verdict when the file itself is
-        // newer than the review cutoff; otherwise the commit walk decides alone.
-        const needsDirtyCheck = cutoff !== undefined && mtimeSec > cutoff
+        // A file can only change its own verdict when it is newer than the
+        // review cutoff. A directory's own mtime does not change on a content
+        // edit inside it, so directory refs always run the dirty scan when a
+        // review cutoff exists.
+        const needsDirtyCheck = cutoff !== undefined && (mtimeSec > cutoff || isDirectory)
 
-        // Resolve the ref against its own repository. Refs inside a repo share
-        // that repo's walk; refs outside every repo fall back to file mtime.
-        const repoRoot = await repoRootFor(path.dirname(absRef))
+        // Resolve the ref against its own repository. A directory is a valid
+        // ref, so start the lookup at the ref itself; a file starts at its
+        // parent. Refs outside every repo fall back to mtime.
+        const repoRoot = await repoRootFor(isDirectory ? absRef : path.dirname(absRef))
         let repoRel: string | undefined
         let touched: number | undefined
         let dirty = false
@@ -418,8 +495,10 @@ export async function computeStaleness(
             repoRel = relative
             const key = relative.toLowerCase()
             context = await contextFor(repoRoot, needsDirtyCheck)
-            touched = context.touches?.get(key)
-            dirty = needsDirtyCheck && context.dirty.has(key)
+            touched = newestTouch(context.touches, key, isDirectory)
+            dirty =
+              needsDirtyCheck &&
+              isDirty(context.dirty, key, isDirectory, cutoff, repoRoot)
           }
         }
 
@@ -529,6 +608,7 @@ export async function computeStaleness(
     walkMs: context.walkMs,
     dirtyMs: context.dirtyMs,
     cached: context.cached,
+    slow: context.slow,
     truncated: context.truncated,
     failed: context.failed,
     ...(context.error ? { error: context.error } : {}),
@@ -549,6 +629,14 @@ export async function computeStaleness(
   if (dirtyFailed > 0) {
     notes.push(
       `working-tree scan failed in ${dirtyFailed} repo(s); refs that needed it are marked unverified`,
+    )
+  }
+  const slowRepos = gitRepos.filter((repo) => repo.slow).length
+  if (slowRepos > 0) {
+    notes.push(
+      `${slowRepos} git history walk(s) took >=${Math.round(GIT_SLOW_WALK_MS / 1000)}s ` +
+        `(timeout ${Math.round(GIT_HISTORY_TIMEOUT_MS / 1000)}s); ` +
+        "check disk/antivirus pressure and keep the history cache warm",
     )
   }
   const lowSignalOnly = pages.filter(
@@ -592,6 +680,7 @@ export async function computeStaleness(
       failed: failedRepos,
       truncated: truncatedRepos,
       cached: gitRepos.filter((repo) => repo.cached).length,
+      slow: slowRepos,
     },
   }
 }
@@ -628,9 +717,11 @@ export function formatPageStaleness(page: PageStaleness): string[] {
         ? " (no root mapping on this machine)"
         : ref.state === "unverified"
           ? " (git history unavailable; freshness not verified)"
-          : when
-            ? ` (${ref.datedBy === "mtime" ? "mtime" : "commit"} ${when})`
-            : ""
+          : ref.state === "dirty"
+            ? " (uncommitted change)"
+            : when
+              ? ` (${ref.datedBy === "mtime" ? "mtime" : "commit"} ${when})`
+              : ""
     lines.push(`    ${ref.state}: ${ref.ref}${suffix}`)
   }
 

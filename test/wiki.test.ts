@@ -611,13 +611,53 @@ test("wiki tools emit debug summaries and graph cache traces", async (t) => {
   )
   assert.equal(status?.details?.pages, 3)
   assert.equal(status?.details?.contentPages, 1)
+  assert.equal(status?.details?.sessionID, "ses_1")
+  assert.equal(typeof status?.details?.graphCached, "boolean")
+  assert.equal(typeof status?.details?.graphMs, "number")
 
   const lint = events.find(
     (event) => event.message === "tool" && event.details?.tool === "wiki_lint",
   )
   assert.equal(lint?.details?.format, "markdown")
   assert.equal(typeof lint?.details?.refs, "number")
+  assert.equal(typeof lint?.details?.missingRefs, "number")
+  assert.equal(typeof lint?.details?.unverifiedRefs, "number")
+  assert.equal(typeof lint?.details?.gitSlow, "number")
   assert.equal(typeof lint?.details?.durationMs, "number")
+})
+
+test("wiki_ingest reports file and content counts and warns about orphans", async (t) => {
+  const root = fixture({
+    "index.md": page("Index", [], "2026-12-01", []),
+    "log.md": "# Wiki log\n",
+  })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const ingest = createWikiTools({
+    wikiDir: root,
+    workspace: root,
+    displayDir: ".opencode/wiki",
+    maxPages: 20,
+    role: "isolated",
+    writes: "auto",
+  }).find((tool) => tool.name === "wiki_ingest")!
+  const result = (await ingest.execute(
+    {
+      page: "concepts/new",
+      title: "New",
+      summary: "A new page",
+      tags: ["t"],
+      sourceRefs: [],
+      body: "Body.",
+    },
+    { sessionID: "ses_1" },
+  )) as { content: string; metadata?: Record<string, unknown> }
+
+  assert.equal(result.metadata?.pages, 3)
+  assert.equal(result.metadata?.contentPages, 1)
+  assert.equal(result.metadata?.warnings, 1)
+  assert.match(result.content, /3 pages \(1 content\)/)
+  assert.match(result.content, /no inbound wiki links/)
 })
 
 test("wiki_lint separates portability from staleness and flags empty refs", async (t) => {

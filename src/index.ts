@@ -15,6 +15,7 @@ import type { WikiRoleOption } from "./types.js"
 import { PLUGIN_VERSION } from "./version.js"
 import { createWikiTools } from "./wiki-tools.js"
 import { buildWikiBrief } from "./wiki/brief.js"
+import { createGitWalkCache } from "./wiki/git.js"
 import { getWikiGraph } from "./wiki/graph.js"
 import { buildWikiHelp, type WikiHelpTopic } from "./wiki/help.js"
 import { lintWiki } from "./wiki/lint.js"
@@ -155,6 +156,9 @@ export default Plugin.define({
       canonical: canonicalDirectory,
       ...(sourceRoots ? { roots: sourceRoots } : {}),
     })
+    // Durable history-walk cache: the in-process cache dies on every reload,
+    // and cold git walks dominate a large wiki's first lint.
+    const gitCache = createGitWalkCache(ctx.storage)
     const config = {
       wikiDir,
       workspace,
@@ -167,6 +171,7 @@ export default Plugin.define({
       writes: options.writes,
       contextBudgetTokens: options.contextBudgetTokens,
       logger,
+      ...(gitCache ? { gitCache } : {}),
       ...(sourceRoots ? { sourceRoots } : {}),
       ...(options.logFindingIds ? { logFindingIds: true } : {}),
     }
@@ -182,6 +187,7 @@ export default Plugin.define({
       wikiExternal: external,
       role,
       roleOption: options.role,
+      gitCache: Boolean(gitCache),
       tools: options.tools,
       maxPages: options.maxPages,
       protocol: options.protocol,
@@ -318,6 +324,7 @@ export default Plugin.define({
                 maxPages: options.maxPages,
                 ...(canonicalDirectory ? { canonical: canonicalDirectory } : {}),
                 ...(sourceRoots ? { sourceRoots } : {}),
+                ...(gitCache ? { gitCache } : {}),
                 onWarn: (message: string, details?: Record<string, unknown>) =>
                   logger.warn(message, details),
               }
@@ -357,6 +364,7 @@ export default Plugin.define({
                     budgetTokens: options.contextBudgetTokens,
                     limit: 4,
                     freshness: "none",
+                    ...(gitCache ? { gitCache } : {}),
                   })).text
                 }
               }
@@ -410,6 +418,7 @@ export default Plugin.define({
                       reviewFindings: review.findingCount,
                       gitMs: review.staleness.git.gitMs,
                       gitFailed: review.staleness.git.failed,
+                      gitSlow: review.staleness.git.slow,
                     }
                   : {}),
               })

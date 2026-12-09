@@ -122,12 +122,12 @@ The plugin always reads `.opencode/wiki-manager.json` from `ctx.location.project
 | `contextBudgetTokens` | integer | `1500` | Default `wiki_context` budget, 250-8000; per-call `budgetTokens` overrides it. |
 | `injectSubagents` | boolean | `true` | Inject the protocol into child/subagent sessions when the host can detect them. |
 | `sourceRoots` | object | - | Map logical ref roots to absolute directories for `root:path` refs. |
-| `staleDays` | integer | `90` | Lint also lists pages older than this when requested; 0 disables the date wheel. |
-| `maxLogEntries` | integer | `400` | Cap on parsed `log.md` headings during maintenance. |
-| `logLevel` | string | `"info"` | `debug` adds bounded tool and graph-scan summaries (never page text). |
+| `logLevel` | string | `"error"` | `debug` adds bounded tool and graph-scan summaries (never page text). |
 | `logFile` | string | - | JSONL diagnostics path. |
 | `logMaxBytes` | integer | `0` | Rotate the log to `.1` after this size; 0 disables rotation. |
 | `logFindingIds` | boolean | `false` | Add page ids to lint/tool debug metadata. |
+
+`staleDays` is a per-call argument of `wiki_status` and `wiki_lint`, not a settings option. There is no log-entry cap setting; `logMaxBytes` bounds the diagnostic JSONL file instead.
 
 ### `writes` and roles
 
@@ -146,7 +146,7 @@ Use portable `<root>:<path>` refs:
 - `wiki-manager:src/wiki/lint.ts` — a sibling package directory; an `opencode-` prefix is optional.
 - `https://...` — external evidence.
 
-Absolute refs still resolve on this machine but are reported as non-portable. Unknown logical roots produce a warning, not a write failure. A ref that escapes its root fails the write.
+A ref may name a file or a directory. Inside a git repository, staleness for a directory ref follows the newest commit (or working-tree change) of any file under it, and a ref to the repository root is evaluated against the whole repository. Refs outside git use file or directory mtime. Absolute refs still resolve on this machine but are reported as non-portable. Unknown logical roots produce a warning, not a write failure. A ref that escapes its root fails the write.
 
 ## Write safety
 
@@ -194,7 +194,7 @@ Each worktree gets its own wiki copy when `directory` is relative. `wiki_status(
 
 `wiki_lint` reports frontmatter, stale/dead/unverified/empty refs, unresolved roots, non-portable refs, orphans, dangling links, uncataloged pages, missing `lastReviewed`, and encoding damage.
 
-Cost is dominated by git: one bounded `git log` walk per repository, then a working-tree scan only when a ref is newer than its page's review cutoff. Probes are async, walks for different repos run concurrently, and a 60 s HEAD-keyed cache makes repeat lints cheap. A failed probe marks affected refs **unverified**, never fresh.
+Cost is dominated by git: one bounded `git log` walk per repository, then a working-tree scan only when a ref is newer than its page's review cutoff (directory refs always scan the tree when a cutoff exists). Probes are async, walks for different repos run concurrently, and a 10 min HEAD-keyed cache makes repeat lints cheap; a new commit invalidates the walk immediately. When the host exposes durable plugin storage, completed walks are also saved there (versioned repo-hash key, same 10 min TTL, at most 32 repositories), so the first lint after a plugin reload is warm instead of a cold 10 s walk; cache reads and writes are best-effort and never fail a lint. The durable value holds repository file paths and commit timestamps only, never file contents. History walks have a 30 s timeout, and a walk over 10 s sets `gitSlow`/adds a lint note so the margin is visible. A failed probe marks affected refs **unverified**, never fresh.
 
 `wiki_status` is git-free. `wiki_context` is git-free unless `freshness: "top"` is requested. `staleDays` adds a frontmatter age wheel only when asked.
 
@@ -210,7 +210,7 @@ Cost is dominated by git: one bounded `git log` walk per repository, then a work
 
 ## Diagnostics
 
-`logLevel: "debug"` emits JSONL events: `resolved` (plugin version, settings source), `enabled` (role, protocol, writes, tool count), `context hook` (one line per session per setup), `tool` (duration and bounded counts, never page text), `graph scan` (cache hit/miss and duration), and `command`. `logMaxBytes` rotates to `.1`; `logFindingIds` adds page ids to finding metadata.
+`logLevel: "debug"` emits JSONL events: `resolved` (plugin version, settings source, `gitCache` availability), `enabled` (role, protocol, writes, tool count), `context hook` (one line per session per setup), `tool` (session id, duration, graph-cache fields, and bounded counts; never page text), `graph scan` (cache hit/miss and duration), and `command`. Lint tool lines add `missingRefs`/`unverifiedRefs` (ref counts, alongside the page counts) and `gitSlow`; `gitCached` includes durable hits after a reload. `wiki_status` tool lines expose `graphCached`/`graphMs`. `logMaxBytes` rotates to `.1`; `logFindingIds` adds page ids to finding metadata.
 
 ## Local development
 

@@ -133,8 +133,16 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
         })
 
         const after = getWikiGraph(config.wikiDir, { maxPages: config.maxPages })
+        const contentPages = [...after.pages.values()].filter((page) => page.isContent).length
+        const written = after.pages.get(result.page)
+        if (!result.dryRun && written?.isContent && written.inbound.length === 0) {
+          result.warnings.push(
+            `"${result.page}" has no inbound wiki links; link it from a related page or it will be reported as an orphan.`,
+          )
+        }
         const health = {
-          pages: [...after.pages.values()].filter((page) => page.isContent).length,
+          pages: after.pageCount,
+          contentPages,
           orphans: after.orphans.length,
           dangling: after.dangling.length,
           uncataloged: after.uncataloged.length,
@@ -149,7 +157,7 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
           `- log: ${result.log}`,
           result.dryRun ? "- no files changed" : undefined,
           warningsLine(result.warnings),
-          `- graph: ${health.pages} pages, ${health.orphans} orphan(s), ${health.dangling} dangling link(s), ${health.uncataloged} uncataloged`,
+          `- graph: ${health.pages} pages (${health.contentPages} content), ${health.orphans} orphan(s), ${health.dangling} dangling link(s), ${health.uncataloged} uncataloged`,
         ].filter((line): line is string => Boolean(line)).join("\n")
 
         return {

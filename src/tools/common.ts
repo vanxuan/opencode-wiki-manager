@@ -1,5 +1,6 @@
 /** Shared configuration and small helpers for wiki tool wrappers. */
 import type { ToolInfo } from "../context.js"
+import type { GitWalkCache } from "../wiki/git.js"
 import type { WikiRole } from "../wiki/prompt.js"
 import type { Logger, WikiWriteMode } from "../types.js"
 import { createSourceResolver } from "../wiki/source-refs.js"
@@ -29,6 +30,8 @@ export interface WikiToolsConfig {
   sourceRoots?: Record<string, string>
   /** Include finding page ids (not page text) in tool log lines. */
   logFindingIds?: boolean
+  /** Durable history-walk cache shared by lint and freshness probes. */
+  gitCache?: GitWalkCache
   /** Optional debug sink for tool timing and result summaries. */
   logger?: Logger
 }
@@ -104,6 +107,7 @@ export function withDebug(config: WikiToolsConfig, tool: ToolInfo): ToolInfo {
             : {}
         logger.debug("tool", {
           tool: tool.name,
+          sessionID: context.sessionID,
           durationMs: Date.now() - startedAt,
           ...metadata,
         })
@@ -111,6 +115,7 @@ export function withDebug(config: WikiToolsConfig, tool: ToolInfo): ToolInfo {
       } catch (error) {
         logger.debug("tool failed", {
           tool: tool.name,
+          sessionID: context.sessionID,
           durationMs: Date.now() - startedAt,
           error: String(error),
         })

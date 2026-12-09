@@ -7,6 +7,7 @@
  * command.
  */
 import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
 
 /** Result of one commit-history walk. */
 export interface FileTouchTimestamps {
@@ -22,6 +23,8 @@ export interface FileTouchTimestamps {
   durationMs: number
   /** True when a cached walk satisfied the request. */
   cached: boolean
+  /** True when the walk took long enough to approach the timeout. */
+  slow: boolean
   /** Failure detail when `ok` is false. */
   error?: string
 }
@@ -36,6 +39,33 @@ export interface WorkingTreeChanges {
   untrackedFiles: string[]
   durationMs: number
   error?: string
+}
+
+/** Serializable form of one history walk, safe to keep in plugin storage. */
+export interface GitWalkCacheEntry {
+  readonly version: number
+  readonly head: string
+  readonly sinceIso: string
+  readonly maxCommits: number
+  /** Unix ms when the walk completed, used for the TTL. */
+  readonly at: number
+  readonly commitCount: number
+  readonly truncated: boolean
+  readonly slow: boolean
+  readonly timestamps: ReadonlyArray<readonly [string, number]>
+}
+
+/** Durable cache adapter used to survive plugin reloads. */
+export interface GitWalkCache {
+  get(key: string): Promise<GitWalkCacheEntry | undefined>
+  set(key: string, entry: GitWalkCacheEntry): Promise<void>
+}
+
+/** Structural subset of the host's durable JSON storage. */
+export interface JsonCacheStorage {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+  remove?(key: string): Promise<void>
 }
 
 interface GitRunOptions {
@@ -92,10 +122,147 @@ interface TouchCacheEntry {
   result: FileTouchTimestamps
 }
 
-/** Short-lived per-process cache: a repeat lint in one session should not re-walk history. */
-const TOUCH_CACHE_TTL_MS = 60_000
+/**
+ * History walk timeout. Observed cold Windows walks reached 13.5 s, so the old
+ * 15 s ceiling had little margin; a slow disk or antivirus scan would turn a
+ * complete history into "unverified" refs.
+ */
+export const GIT_HISTORY_TIMEOUT_MS = 30_000
+
+/** Walks longer than this are reported (the timeout is no longer far away). */
+export const GIT_SLOW_WALK_MS = 10_000
+
+/**
+ * Per-process cache: a repeat lint should not re-walk history. HEAD is the
+ * correctness key, so an unchanged HEAD makes the walk immutable; the TTL only
+ * bounds memory and covers shallow-fetch/graft changes that leave HEAD alone.
+ */
+const TOUCH_CACHE_TTL_MS = 10 * 60_000
 const TOUCH_CACHE_LIMIT = 64
 const touchCache = new Map<string, TouchCacheEntry>()
+
+/** Bump when {@link GitWalkCacheEntry} changes shape. */
+export const GIT_WALK_CACHE_VERSION = 1
+const GIT_WALK_KEY_PREFIX = "git-walk.v1."
+const GIT_WALK_INDEX_KEY = `${GIT_WALK_KEY_PREFIX}index`
+const GIT_WALK_INDEX_LIMIT = 32
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+/**
+ * Stable storage key for a repository path. The path itself is hashed so a
+ * project's storage does not contain filesystem locations; casing is folded on
+ * Windows because the same checkout can be reported in either case.
+ */
+export function gitWalkCacheKey(cwd: string): string {
+  const normalized = cwd.replace(/\\/g, "/").replace(/\/+$/, "")
+  const stable = process.platform === "win32" ? normalized.toLowerCase() : normalized
+  const hash = createHash("sha256").update(stable).digest("hex").slice(0, 32)
+  return `${GIT_WALK_KEY_PREFIX}${hash}`
+}
+
+function parseGitWalkCacheEntry(value: unknown): GitWalkCacheEntry | undefined {
+  if (!isRecord(value)) return undefined
+  if (value.version !== GIT_WALK_CACHE_VERSION) return undefined
+  if (typeof value.head !== "string" || value.head.length === 0) return undefined
+  if (typeof value.sinceIso !== "string") return undefined
+  if (typeof value.maxCommits !== "number" || !Number.isInteger(value.maxCommits)) return undefined
+  if (typeof value.at !== "number" || !Number.isFinite(value.at)) return undefined
+  if (typeof value.commitCount !== "number" || !Number.isInteger(value.commitCount)) return undefined
+  if (typeof value.truncated !== "boolean" || typeof value.slow !== "boolean") return undefined
+  if (!Array.isArray(value.timestamps)) return undefined
+
+  const timestamps: Array<[string, number]> = []
+  for (const item of value.timestamps) {
+    if (!Array.isArray(item) || item.length !== 2) return undefined
+    const [file, touchedAt] = item
+    if (typeof file !== "string" || typeof touchedAt !== "number" || !Number.isFinite(touchedAt)) {
+      return undefined
+    }
+    timestamps.push([file, touchedAt])
+  }
+
+  return {
+    version: GIT_WALK_CACHE_VERSION,
+    head: value.head,
+    sinceIso: value.sinceIso,
+    maxCommits: value.maxCommits,
+    at: value.at,
+    commitCount: value.commitCount,
+    truncated: value.truncated,
+    slow: value.slow,
+    timestamps,
+  }
+}
+
+interface GitWalkIndexEntry {
+  key: string
+  at: number
+}
+
+function removeQuietly(storage: JsonCacheStorage, key: string): void {
+  try {
+    void storage.remove?.(key)?.catch(() => {})
+  } catch {
+    // Cache cleanup is best effort.
+  }
+}
+
+/**
+ * Adapt the host's durable JSON storage into the tiny cache interface used by
+ * the git probe. Keeps at most {@link GIT_WALK_INDEX_LIMIT} repository walks and
+ * drops entries older than the memory-cache TTL. All failures are swallowed:
+ * the cache must never break a lint.
+ */
+export function createGitWalkCache(storage: JsonCacheStorage | undefined): GitWalkCache | undefined {
+  if (!storage) return undefined
+
+  return {
+    async get(key) {
+      let raw: unknown
+      try {
+        raw = await storage.get(key)
+      } catch {
+        return undefined
+      }
+      const entry = parseGitWalkCacheEntry(raw)
+      if (!entry) {
+        if (raw !== undefined) removeQuietly(storage, key)
+        return undefined
+      }
+      if (Date.now() - entry.at > TOUCH_CACHE_TTL_MS) {
+        removeQuietly(storage, key)
+        return undefined
+      }
+      return entry
+    },
+
+    async set(key, entry) {
+      try {
+        await storage.set(key, entry)
+        const raw = await storage.get(GIT_WALK_INDEX_KEY)
+        const now = Date.now()
+        const index: GitWalkIndexEntry[] = []
+        if (Array.isArray(raw)) {
+          for (const item of raw) {
+            if (!isRecord(item)) continue
+            if (typeof item.key !== "string" || typeof item.at !== "number") continue
+            if (item.key === key || now - item.at > TOUCH_CACHE_TTL_MS) continue
+            index.push({ key: item.key, at: item.at })
+          }
+        }
+        index.unshift({ key, at: entry.at })
+        const evicted = index.splice(GIT_WALK_INDEX_LIMIT)
+        await storage.set(GIT_WALK_INDEX_KEY, index)
+        for (const item of evicted) removeQuietly(storage, item.key)
+      } catch {
+        // Cache writes are optional; the memory cache still works.
+      }
+    },
+  }
+}
 
 /** Drop cached history walks (tests and explicit refresh paths). */
 export function clearGitCache(): void {
@@ -113,6 +280,12 @@ function pruneTouchCache(now: number): void {
   }
 }
 
+/** Options for a history walk. */
+export interface GitWalkOptions {
+  /** Durable cache adapter that survives plugin reloads. */
+  cache?: GitWalkCache
+}
+
 /**
  * Map each file touched since `sinceIso` to the timestamp of its newest commit,
  * using a single `git log --name-only` walk. A failed walk is reported as
@@ -122,6 +295,7 @@ export async function getFileTouchTimestamps(
   cwd: string,
   sinceIso: string,
   maxCommits: number,
+  options: GitWalkOptions = {},
 ): Promise<FileTouchTimestamps> {
   const startedAt = Date.now()
   if (!/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(sinceIso)) {
@@ -132,6 +306,7 @@ export async function getFileTouchTimestamps(
       truncated: false,
       durationMs: 0,
       cached: false,
+      slow: false,
       error: `invalid since date: ${sinceIso}`,
     }
   }
@@ -143,6 +318,7 @@ export async function getFileTouchTimestamps(
       truncated: false,
       durationMs: 0,
       cached: false,
+      slow: false,
       error: `invalid maxCommits: ${maxCommits}`,
     }
   }
@@ -163,6 +339,36 @@ export async function getFileTouchTimestamps(
         cached: true,
       }
     }
+
+    if (options.cache) {
+      let durable: GitWalkCacheEntry | undefined
+      try {
+        durable = await options.cache.get(gitWalkCacheKey(cwd))
+      } catch {
+        durable = undefined
+      }
+      if (
+        durable &&
+        durable.head === head &&
+        durable.sinceIso === sinceIso &&
+        durable.maxCommits === maxCommits &&
+        Date.now() - durable.at <= TOUCH_CACHE_TTL_MS
+      ) {
+        const result: FileTouchTimestamps = {
+          ok: true,
+          timestamps: new Map(durable.timestamps),
+          commitCount: durable.commitCount,
+          truncated: durable.truncated,
+          durationMs: Date.now() - startedAt,
+          cached: true,
+          slow: durable.slow,
+        }
+        const now = Date.now()
+        touchCache.set(cwd, { head, sinceIso, maxCommits, at: now, result })
+        pruneTouchCache(now)
+        return result
+      }
+    }
   }
 
   try {
@@ -176,7 +382,7 @@ export async function getFileTouchTimestamps(
         "--name-only",
         "--pretty=format:%x1f%ct",
       ],
-      { cwd, timeout: 15_000, maxBuffer: 64 * 1024 * 1024 },
+      { cwd, timeout: GIT_HISTORY_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
     )
 
     const timestamps = new Map<string, number>()
@@ -196,28 +402,49 @@ export async function getFileTouchTimestamps(
       if (existing === undefined || currentTs > existing) timestamps.set(file, currentTs)
     }
 
+    const durationMs = Date.now() - startedAt
     const result: FileTouchTimestamps = {
       ok: true,
       timestamps,
       commitCount,
       truncated: commitCount >= maxCommits,
-      durationMs: Date.now() - startedAt,
+      durationMs,
       cached: false,
+      slow: durationMs >= GIT_SLOW_WALK_MS,
     }
     if (head) {
       const now = Date.now()
       touchCache.set(cwd, { head, sinceIso, maxCommits, at: now, result })
       pruneTouchCache(now)
+      if (options.cache) {
+        try {
+          await options.cache.set(gitWalkCacheKey(cwd), {
+            version: GIT_WALK_CACHE_VERSION,
+            head,
+            sinceIso,
+            maxCommits,
+            at: now,
+            commitCount,
+            truncated: result.truncated,
+            slow: result.slow,
+            timestamps: [...timestamps],
+          })
+        } catch {
+          // The durable cache is an optimization; never fail the probe for it.
+        }
+      }
     }
     return result
   } catch (error) {
+    const durationMs = Date.now() - startedAt
     return {
       ok: false,
       timestamps: new Map(),
       commitCount: 0,
       truncated: false,
-      durationMs: Date.now() - startedAt,
+      durationMs,
       cached: false,
+      slow: durationMs >= GIT_SLOW_WALK_MS,
       error: String(error),
     }
   }
@@ -230,9 +457,19 @@ export async function getFileTouchTimestamps(
 export async function getWorkingTreeChanges(cwd: string): Promise<WorkingTreeChanges> {
   const startedAt = Date.now()
   try {
+    // quotePath=false keeps non-ASCII paths as UTF-8 instead of C-style
+    // escaped strings that cannot match the ref path.
     const [modifiedRaw, untrackedRaw] = await Promise.all([
-      runGit(["diff-index", "--name-only", "-M", "HEAD"], { cwd, timeout: 10_000 }),
-      runGit(["ls-files", "--others", "--exclude-standard"], { cwd, timeout: 5000 }),
+      runGit(["-c", "core.quotePath=false", "diff-index", "--name-only", "-M", "HEAD"], {
+        cwd,
+        timeout: 10_000,
+        maxBuffer: 16 * 1024 * 1024,
+      }),
+      runGit(["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"], {
+        cwd,
+        timeout: 5000,
+        maxBuffer: 8 * 1024 * 1024,
+      }),
     ])
     const changed = modifiedRaw.trim()
     const untracked = untrackedRaw.trim()

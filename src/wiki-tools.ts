@@ -4,7 +4,13 @@
  */
 import * as path from "node:path"
 import type { ToolInfo } from "./context.js"
-import { findPage, getWikiGraph, graphNeighbors, type WikiGraph } from "./wiki/graph.js"
+import {
+  findPage,
+  getWikiGraph,
+  graphNeighbors,
+  type WikiGraph,
+  type WikiGraphTrace,
+} from "./wiki/graph.js"
 import { compareWikiContent } from "./wiki/sync.js"
 import { formatLintReport, lintReportToJson, lintWiki } from "./wiki/lint.js"
 import { formatWikiStatus, inspectWiki, type WikiStatusCanonical } from "./wiki/status.js"
@@ -72,11 +78,13 @@ function statusTool(config: WikiToolsConfig): ToolInfo {
       const input = inputRecord(rawInput)
       const requestedDays = integerValue(input.staleDays)
       const staleDays = requestedDays !== undefined && requestedDays >= 1 ? requestedDays : undefined
-      const report = inspectWiki(
-        config.wikiDir,
-        config.maxPages,
-        staleDays !== undefined ? { staleDays } : undefined,
-      )
+      let graphTrace: WikiGraphTrace | undefined
+      const report = inspectWiki(config.wikiDir, config.maxPages, {
+        ...(staleDays !== undefined ? { staleDays } : {}),
+        onTrace: (trace: WikiGraphTrace) => {
+          graphTrace = trace
+        },
+      })
       const canonical =
         config.canonicalWikiDir &&
         path.resolve(config.canonicalWikiDir) !== path.resolve(config.wikiDir)
@@ -105,6 +113,9 @@ function statusTool(config: WikiToolsConfig): ToolInfo {
           pages: report.pageCount,
           contentPages: report.contentPages,
           truncated: report.truncated,
+          ...(graphTrace
+            ? { graphCached: graphTrace.cached, graphMs: graphTrace.durationMs }
+            : {}),
           ...(report.aging ? { aging: report.aging.count } : {}),
           ...(comparison ? { canonicalPages: comparison.pageCount } : {}),
           ...(contentComparison
@@ -368,6 +379,7 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
           : {}),
         ...(config.canonical ? { canonical: config.canonical } : {}),
         ...(config.sourceRoots ? { sourceRoots: config.sourceRoots } : {}),
+        ...(config.gitCache ? { gitCache: config.gitCache } : {}),
         ...(maxCommits !== undefined ? { maxCommits } : {}),
         ...(page ? { page } : {}),
         ...(dir ? { dir } : {}),
@@ -420,12 +432,15 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
         uncataloged: report.uncataloged.length,
         refs: refs.length,
         refsByMtime: refs.filter((ref) => ref.datedBy === "mtime").length,
+        missingRefs: refs.filter((ref) => ref.state === "missing").length,
         unresolvedRefs: refs.filter((ref) => ref.state === "unresolved").length,
+        unverifiedRefs: refs.filter((ref) => ref.state === "unverified").length,
         gitRepos: report.staleness.git.repos.length,
         gitMs: report.staleness.git.gitMs,
         gitFailed: report.staleness.git.failed,
         gitTruncated: report.staleness.git.truncated,
         gitCached: report.staleness.git.cached,
+        gitSlow: report.staleness.git.slow,
         ...(report.focus
           ? {
               ...(report.focus.page ? { focusPage: report.focus.page } : {}),

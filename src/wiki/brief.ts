@@ -7,6 +7,7 @@
  */
 import type { WikiGraph } from "./graph.js"
 import { searchWiki, type WikiSearchHit } from "./search.js"
+import type { GitWalkCache } from "./git.js"
 import { computeStaleness } from "./staleness.js"
 import type { SourceResolver } from "./source-refs.js"
 import { pageSetDrift } from "./sync.js"
@@ -23,6 +24,8 @@ export interface WikiBriefInput {
   budgetTokens?: number
   limit?: number
   freshness?: "none" | "top"
+  /** Durable history-walk cache for freshness probes. */
+  gitCache?: GitWalkCache
 }
 
 export interface WikiBriefResult {
@@ -150,6 +153,7 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
         resolver: input.resolver,
         pageFilter: (id) => topIds.has(id),
         maxCommits: 100,
+        ...(input.gitCache ? { gitCache: input.gitCache } : {}),
       })
       const states = stale.pages.map((page) => `${page.id}: ${page.state}`)
       if (states.length > 0) blocks.push(`Freshness: ${states.join(" | ")}`)

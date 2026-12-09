@@ -79,6 +79,7 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
         budgetTokens,
         limit,
         freshness,
+        ...(config.gitCache ? { gitCache: config.gitCache } : {}),
       })
 
       return {

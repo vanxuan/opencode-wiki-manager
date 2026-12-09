@@ -5,8 +5,16 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { test } from "node:test"
 import { buildWikiGraph } from "../src/wiki/graph.js"
+import {
+  GIT_WALK_CACHE_VERSION,
+  clearGitCache,
+  createGitWalkCache,
+  getFileTouchTimestamps,
+  gitWalkCacheKey,
+  type GitWalkCacheEntry,
+} from "../src/wiki/git.js"
 import { lintWiki } from "../src/wiki/lint.js"
-import { computeStaleness, stalenessCounts } from "../src/wiki/staleness.js"
+import { computeStaleness, formatPageStaleness, stalenessCounts } from "../src/wiki/staleness.js"
 
 function git(args: string[], cwd: string, date?: string): void {
   const env: NodeJS.ProcessEnv = { ...process.env }
@@ -21,6 +29,22 @@ function git(args: string[], cwd: string, date?: string): void {
     windowsHide: true,
     timeout: 15_000,
   })
+}
+
+function memoryStorage() {
+  const values = new Map<string, unknown>()
+  return {
+    values,
+    async get(key: string): Promise<unknown> {
+      return values.get(key)
+    },
+    async set(key: string, value: unknown): Promise<void> {
+      values.set(key, value)
+    },
+    async remove(key: string): Promise<void> {
+      values.delete(key)
+    },
+  }
 }
 
 function pageFile(options: {
@@ -233,6 +257,141 @@ test("staleness uses the nested repository that owns a ref", async (t) => {
   }
 })
 
+test("directory sourceRefs follow commits under the directory", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "wiki-manager-dirref-"))
+  const wikiDir = path.join(root, ".opencode", "wiki")
+  mkdirSync(path.join(root, "src"), { recursive: true })
+  mkdirSync(wikiDir, { recursive: true })
+  try {
+    git(["init"], root)
+    git(["config", "user.email", "test@example.invalid"], root)
+    git(["config", "user.name", "test"], root)
+    git(["config", "commit.gpgsign", "false"], root)
+  } catch {
+    rmSync(root, { recursive: true, force: true })
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  writeFileSync(path.join(root, "src", "a.ts"), "export const a = 1\n")
+  writeFileSync(
+    path.join(wikiDir, "page.md"),
+    pageFile({ title: "Directory", refs: [".", "src"], reviewed: "2025-01-01" }),
+  )
+  git(["add", "."], root)
+  git(["commit", "-m", "initial"], root, "2025-05-05T10:00:00Z")
+  writeFileSync(path.join(root, "src", "a.ts"), "export const a = 2\n")
+  git(["add", "src/a.ts"], root)
+  git(["commit", "-m", "change src"], root, "2026-11-15T10:00:00Z")
+
+  const graph = buildWikiGraph(wikiDir, { maxPages: 20 })
+  const result = await computeStaleness(graph, root, {
+    nowMs: Date.parse("2026-11-17T12:00:00Z"),
+  })
+  const page = result.pages[0]
+
+  assert.equal(page?.state, "stale")
+  assert.deepEqual(
+    page?.refs.map((ref) => [ref.ref, ref.state, ref.datedBy]),
+    [
+      [".", "changed", "git"],
+      ["src", "changed", "git"],
+    ],
+  )
+  assert.ok(
+    page?.refs.every(
+      (ref) => ref.touchedAt && ref.touchedAt >= Date.parse("2026-11-15T00:00:00Z") / 1000,
+    ),
+  )
+})
+
+test("directory refs ignore dirty files older than the review cutoff", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "wiki-manager-dirref-cutoff-"))
+  const wikiDir = path.join(root, ".opencode", "wiki")
+  mkdirSync(path.join(root, "src"), { recursive: true })
+  mkdirSync(wikiDir, { recursive: true })
+  try {
+    git(["init"], root)
+    git(["config", "user.email", "test@example.invalid"], root)
+    git(["config", "user.name", "test"], root)
+    git(["config", "commit.gpgsign", "false"], root)
+  } catch {
+    rmSync(root, { recursive: true, force: true })
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  writeFileSync(path.join(root, "src", "a.ts"), "export const a = 1\n")
+  writeFileSync(
+    path.join(wikiDir, "page.md"),
+    pageFile({ title: "Cutoff", refs: ["src"], reviewed: "2025-01-01" }),
+  )
+  git(["add", "."], root)
+  git(["commit", "-m", "initial"], root, "2024-05-05T10:00:00Z")
+
+  const oldDirty = path.join(root, "src", "old.tmp")
+  writeFileSync(oldDirty, "old\n")
+  utimesSync(oldDirty, new Date("2024-06-01T00:00:00Z"), new Date("2024-06-01T00:00:00Z"))
+  const graph = buildWikiGraph(wikiDir, { maxPages: 20 })
+  const before = await computeStaleness(graph, root, {
+    nowMs: Date.parse("2026-11-17T12:00:00Z"),
+  })
+  assert.equal(before.pages[0]?.state, "fresh")
+
+  writeFileSync(path.join(root, "src", "new.tmp"), "new\n")
+  const after = await computeStaleness(graph, root, {
+    nowMs: Date.parse("2026-11-17T12:00:00Z"),
+  })
+  assert.equal(after.pages[0]?.state, "stale")
+  assert.equal(after.pages[0]?.refs[0]?.state, "dirty")
+})
+
+test("dirty detection handles non-ASCII paths", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "wiki-manager-unicoderef-"))
+  const wikiDir = path.join(root, ".opencode", "wiki")
+  mkdirSync(wikiDir, { recursive: true })
+  try {
+    git(["init"], root)
+    git(["config", "user.email", "test@example.invalid"], root)
+    git(["config", "user.name", "test"], root)
+    git(["config", "commit.gpgsign", "false"], root)
+  } catch {
+    rmSync(root, { recursive: true, force: true })
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const source = path.join(root, "café.ts")
+  writeFileSync(source, "export const a = 1\n")
+  writeFileSync(
+    path.join(wikiDir, "page.md"),
+    pageFile({ title: "Unicode", refs: ["café.ts", "naïve.ts"], reviewed: "2025-01-01" }),
+  )
+  git(["add", "."], root)
+  git(["commit", "-m", "initial"], root, "2024-05-05T10:00:00Z")
+  writeFileSync(source, "export const a = 2\n")
+  // Untracked non-ASCII paths exercise `ls-files` separately from `diff-index`.
+  writeFileSync(path.join(root, "naïve.ts"), "export const b = 1\n")
+
+  const graph = buildWikiGraph(wikiDir, { maxPages: 20 })
+  const result = await computeStaleness(graph, root, {
+    nowMs: Date.parse("2026-11-17T12:00:00Z"),
+  })
+  const page = result.pages[0]
+
+  assert.equal(page?.state, "stale")
+  assert.deepEqual(
+    page?.refs.map((ref) => [ref.ref, ref.state]),
+    [
+      ["café.ts", "dirty"],
+      ["naïve.ts", "dirty"],
+    ],
+  )
+})
+
 test("staleness compares sourceRefs with git history and the working tree", async (t) => {
   const fixture = makeRepo()
   if (!fixture) {
@@ -254,6 +413,11 @@ test("staleness compares sourceRefs with git history and the working tree", asyn
   assert.equal(byId.get("entities/fresh")?.state, "fresh")
   assert.equal(byId.get("entities/dirty")?.state, "stale")
   assert.equal(byId.get("entities/dirty")?.refs[0]?.state, "dirty")
+  assert.ok(
+    formatPageStaleness(byId.get("entities/dirty")!).some((line) =>
+      line.includes("(uncommitted change)"),
+    ),
+  )
   assert.equal(byId.get("entities/quiet-dirty")?.state, "fresh")
   assert.equal(byId.get("entities/untracked")?.state, "stale")
   assert.equal(byId.get("entities/untracked")?.refs[0]?.state, "dirty")
@@ -397,6 +561,174 @@ test("a second staleness pass reuses the bounded commit walk", async (t) => {
     second.pages.map((page) => [page.id, page.state]),
     first.pages.map((page) => [page.id, page.state]),
   )
+})
+
+test("a durable history cache survives an in-memory cache clear", async (t) => {
+  const fixture = makeRepo()
+  if (!fixture) {
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
+
+  const storage = memoryStorage()
+  const cache = createGitWalkCache(storage)
+  assert.ok(cache)
+
+  const first = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
+  assert.equal(first.ok, true)
+  assert.equal(first.cached, false)
+  assert.ok(storage.values.size >= 2)
+
+  clearGitCache()
+  const second = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
+  assert.equal(second.ok, true)
+  assert.equal(second.cached, true)
+  assert.equal(second.commitCount, first.commitCount)
+  assert.deepEqual([...second.timestamps], [...first.timestamps])
+})
+
+test("a durable history cache ignores an expired entry", async (t) => {
+  const fixture = makeRepo()
+  if (!fixture) {
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
+
+  const storage = memoryStorage()
+  const cache = createGitWalkCache(storage)
+  assert.ok(cache)
+  const first = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
+  assert.equal(first.cached, false)
+
+  const key = gitWalkCacheKey(fixture.root)
+  const entry = storage.values.get(key) as GitWalkCacheEntry
+  storage.values.set(key, { ...entry, at: Date.now() - 11 * 60_000 })
+  clearGitCache()
+  const second = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
+
+  assert.equal(second.cached, false)
+  assert.equal(second.ok, true)
+})
+
+test("a durable history cache ignores malformed storage", async (t) => {
+  const fixture = makeRepo()
+  if (!fixture) {
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
+
+  const storage = memoryStorage()
+  const cache = createGitWalkCache(storage)
+  assert.ok(cache)
+  storage.values.set(gitWalkCacheKey(fixture.root), {
+    version: GIT_WALK_CACHE_VERSION,
+    head: "HEAD",
+    timestamps: [["src/stale.ts", "not-a-number"]],
+  })
+
+  const result = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
+  assert.equal(result.ok, true)
+  assert.equal(result.cached, false)
+  assert.equal(storage.values.has(gitWalkCacheKey(fixture.root)), true)
+})
+
+test("a new commit invalidates the durable history cache", async (t) => {
+  const fixture = makeRepo()
+  if (!fixture) {
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
+
+  const storage = memoryStorage()
+  const cache = createGitWalkCache(storage)
+  assert.ok(cache)
+  const first = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
+  assert.equal(first.cached, false)
+
+  writeFileSync(path.join(fixture.root, "src", "newer.ts"), "export const n = 1\n")
+  git(["add", "src/newer.ts"], fixture.root)
+  git(["commit", "-m", "newer"], fixture.root, "2026-12-01T10:00:00Z")
+  clearGitCache()
+  const second = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
+
+  assert.equal(second.ok, true)
+  assert.equal(second.cached, false)
+  assert.equal(second.timestamps.has("src/newer.ts"), true)
+})
+
+test("the durable cache index stays bounded", async () => {
+  const storage = memoryStorage()
+  const cache = createGitWalkCache(storage)
+  assert.ok(cache)
+  const entry = (at: number): GitWalkCacheEntry => ({
+    version: GIT_WALK_CACHE_VERSION,
+    head: "head",
+    sinceIso: "2025-01-01",
+    maxCommits: 500,
+    at,
+    commitCount: 0,
+    truncated: false,
+    slow: false,
+    timestamps: [],
+  })
+
+  for (let index = 0; index < 40; index += 1) {
+    await cache.set(`git-walk.v1.test-${index}`, entry(Date.now()))
+  }
+
+  assert.equal(storage.values.size, 33)
+  assert.equal((storage.values.get("git-walk.v1.index") as unknown[]).length, 32)
+})
+
+test("a staleness pass reuses the durable walk after a reload", async (t) => {
+  const fixture = makeRepo()
+  if (!fixture) {
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
+
+  const storage = memoryStorage()
+  const gitCache = createGitWalkCache(storage)
+  assert.ok(gitCache)
+  const graph = buildWikiGraph(fixture.wikiDir, { maxPages: 100 })
+  const nowMs = Date.parse("2026-11-17T12:00:00Z")
+  const first = await computeStaleness(graph, fixture.root, { nowMs, gitCache })
+  assert.equal(first.git.cached, 0)
+
+  clearGitCache()
+  const second = await computeStaleness(graph, fixture.root, { nowMs, gitCache })
+
+  assert.ok(second.git.cached >= 1)
+  assert.deepEqual(
+    second.pages.map((page) => [page.id, page.state]),
+    first.pages.map((page) => [page.id, page.state]),
+  )
+})
+
+test("lintWiki passes the durable cache to staleness", async (t) => {
+  const fixture = makeRepo()
+  if (!fixture) {
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
+
+  const storage = memoryStorage()
+  const gitCache = createGitWalkCache(storage)
+  assert.ok(gitCache)
+  const first = await lintWiki(fixture.wikiDir, fixture.root, { gitCache })
+  assert.equal(first.staleness.git.cached, 0)
+
+  clearGitCache()
+  const second = await lintWiki(fixture.wikiDir, fixture.root, { gitCache })
+
+  assert.ok(second.staleness.git.cached >= 1)
+  assert.equal(second.staleness.git.repos[0]?.cached, true)
 })
 
 test("explicit sourceRoots resolve logical refs outside discovery", async (t) => {
