@@ -1,6 +1,6 @@
 {
   "name": "opencode-wiki-manager",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "OpenCode 2 plugin for an agent-first, durable project wiki: path-aware recall, one-call capture, and deterministic health checks, stored as plain markdown.",
   "type": "module",
   "license": "MIT",
@@ -23,7 +23,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/*.test.ts",
+    "test": "node test/run.mjs",
     "check": "npm run typecheck && npm test"
   },
   "keywords": [

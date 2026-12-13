@@ -48,7 +48,7 @@ Available tools (all direct, `codemode: false`):
 The package is not published on npm yet. Clone the repository and register the checkout by absolute path:
 
 ```sh
-git clone git@github.com:vanxuan/opencode-wiki-manager.git
+git clone https://github.com/vanxuan/opencode-wiki-manager.git
 cd opencode-wiki-manager
 npm install
 ```
