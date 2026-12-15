@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.5 - 2026-12-15
+
+- Reuse a cached git-history walk when it started earlier than the requested
+  focused `lastReviewed` window: an earlier walk is a superset, so focused
+  lints on pages with different review dates no longer re-walk the same repo.
+- Keep the wider cached walk when a narrower window would overwrite it, in
+  both the in-memory and durable caches.
+- Coalesce parallel lints onto one in-flight walk per repository/HEAD/window
+  instead of each starting its own cold `git log`.
+- Cache repository-root lookups for 10 minutes, removing repeated
+  `git rev-parse --show-toplevel` spawns from warm focused lints on Windows.
+
 ## 0.3.4 - 2026-12-13
 
 - `npm test` works on Node 20 and on Windows shells. The previous

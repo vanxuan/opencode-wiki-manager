@@ -95,13 +95,34 @@ function runGit(args: string[], options: GitRunOptions): Promise<string> {
   })
 }
 
+/**
+ * Root lookups are stable for a checkout but each one spawns git, which costs
+ * 100-300 ms on Windows. Focused lints hit the same workspace, canonical, and
+ * sibling roots repeatedly, so cache the answers briefly (including negatives,
+ * bounded by the same reload-scale TTL as the walk cache).
+ */
+const REPO_ROOT_CACHE_TTL_MS = 10 * 60_000
+const repoRootCache = new Map<string, { root: string | null; at: number }>()
+
+function repoRootCacheKey(cwd: string): string {
+  const normalized = cwd.replace(/\\/g, "/").replace(/\/+$/, "")
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized
+}
+
 /** Resolve the root directory of the git repository containing `cwd`. */
 export async function getRepoRoot(cwd: string): Promise<string | null> {
+  const key = repoRootCacheKey(cwd)
+  const now = Date.now()
+  const hit = repoRootCache.get(key)
+  if (hit && now - hit.at <= REPO_ROOT_CACHE_TTL_MS) return hit.root
+  let root: string | null
   try {
-    return (await runGit(["rev-parse", "--show-toplevel"], { cwd, timeout: 5000 })).trim()
+    root = (await runGit(["rev-parse", "--show-toplevel"], { cwd, timeout: 5000 })).trim() || null
   } catch {
-    return null
+    root = null
   }
+  repoRootCache.set(key, { root, at: now })
+  return root
 }
 
 /** Resolve HEAD, used only as a cache key so a new commit invalidates the walk. */
@@ -121,6 +142,38 @@ interface TouchCacheEntry {
   at: number
   result: FileTouchTimestamps
 }
+
+/**
+ * Whether a walk starting at `cachedSinceIso` covers a request starting at
+ * `requestedSinceIso`. A walk from an earlier date is a superset: every commit
+ * newer than the requested window is present, and `git log` walks newest-first
+ * so truncation still keeps the newest commits. Focused lints use the oldest
+ * reviewed page's window, so two focuses on the same repo rarely share an exact
+ * date; without this a later window would re-walk and shrink the cache.
+ */
+function windowCovers(cachedSinceIso: string, requestedSinceIso: string): boolean {
+  if (cachedSinceIso === requestedSinceIso) return true
+  const cached = Date.parse(cachedSinceIso)
+  const requested = Date.parse(requestedSinceIso)
+  if (!Number.isFinite(cached) || !Number.isFinite(requested)) return false
+  return cached <= requested
+}
+
+interface PendingWalk {
+  cwd: string
+  head: string
+  sinceIso: string
+  maxCommits: number
+  promise: Promise<FileTouchTimestamps>
+}
+
+/**
+ * Walks currently in flight. Parallel tool calls (a batch of focused lints
+ * started within milliseconds) otherwise each miss the cold cache and run the
+ * same git walk. A newer-window request can await an already running older
+ * walk; a wider request still starts its own walk and later supersedes it.
+ */
+const pendingWalks: PendingWalk[] = []
 
 /**
  * History walk timeout. Observed cold Windows walks reached 13.5 s, so the old
@@ -241,6 +294,19 @@ export function createGitWalkCache(storage: JsonCacheStorage | undefined): GitWa
 
     async set(key, entry) {
       try {
+        const existing = parseGitWalkCacheEntry(await storage.get(key).catch(() => undefined))
+        const nowMs = Date.now()
+        // Keep an existing wider walk for the same HEAD: overwriting it with a
+        // narrower focus window would turn the next earlier focus into a miss.
+        if (
+          existing &&
+          existing.head === entry.head &&
+          existing.maxCommits === entry.maxCommits &&
+          nowMs - existing.at <= TOUCH_CACHE_TTL_MS &&
+          windowCovers(existing.sinceIso, entry.sinceIso)
+        ) {
+          return
+        }
         await storage.set(key, entry)
         const raw = await storage.get(GIT_WALK_INDEX_KEY)
         const now = Date.now()
@@ -267,6 +333,8 @@ export function createGitWalkCache(storage: JsonCacheStorage | undefined): GitWa
 /** Drop cached history walks (tests and explicit refresh paths). */
 export function clearGitCache(): void {
   touchCache.clear()
+  pendingWalks.length = 0
+  repoRootCache.clear()
 }
 
 function pruneTouchCache(now: number): void {
@@ -329,7 +397,7 @@ export async function getFileTouchTimestamps(
     if (
       hit &&
       hit.head === head &&
-      hit.sinceIso === sinceIso &&
+      windowCovers(hit.sinceIso, sinceIso) &&
       hit.maxCommits === maxCommits &&
       Date.now() - hit.at <= TOUCH_CACHE_TTL_MS
     ) {
@@ -350,7 +418,7 @@ export async function getFileTouchTimestamps(
       if (
         durable &&
         durable.head === head &&
-        durable.sinceIso === sinceIso &&
+        windowCovers(durable.sinceIso, sinceIso) &&
         durable.maxCommits === maxCommits &&
         Date.now() - durable.at <= TOUCH_CACHE_TTL_MS
       ) {
@@ -364,89 +432,134 @@ export async function getFileTouchTimestamps(
           slow: durable.slow,
         }
         const now = Date.now()
-        touchCache.set(cwd, { head, sinceIso, maxCommits, at: now, result })
+        touchCache.set(cwd, {
+          head,
+          sinceIso: durable.sinceIso,
+          maxCommits,
+          at: now,
+          result,
+        })
         pruneTouchCache(now)
         return result
       }
     }
+
+    const pending = pendingWalks.find(
+      (walk) =>
+        walk.cwd === cwd &&
+        walk.head === head &&
+        walk.maxCommits === maxCommits &&
+        windowCovers(walk.sinceIso, sinceIso),
+    )
+    if (pending) {
+      const shared = await pending.promise
+      return {
+        ...shared,
+        timestamps: new Map(shared.timestamps),
+        durationMs: Date.now() - startedAt,
+        cached: shared.ok,
+      }
+    }
   }
 
-  try {
-    const raw = await runGit(
-      [
-        "-c",
-        "core.quotePath=false",
-        "log",
-        `--since=${sinceIso}`,
-        `--max-count=${maxCommits}`,
-        "--name-only",
-        "--pretty=format:%x1f%ct",
-      ],
-      { cwd, timeout: GIT_HISTORY_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
-    )
+  const walk = (async (): Promise<FileTouchTimestamps> => {
+    try {
+      const raw = await runGit(
+        [
+          "-c",
+          "core.quotePath=false",
+          "log",
+          `--since=${sinceIso}`,
+          `--max-count=${maxCommits}`,
+          "--name-only",
+          "--pretty=format:%x1f%ct",
+        ],
+        { cwd, timeout: GIT_HISTORY_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
+      )
 
-    const timestamps = new Map<string, number>()
-    let commitCount = 0
-    let currentTs = 0
+      const timestamps = new Map<string, number>()
+      let commitCount = 0
+      let currentTs = 0
 
-    for (const line of raw.split(/\r?\n/)) {
-      if (line.startsWith("\x1f")) {
-        currentTs = Number(line.slice(1).trim())
-        commitCount++
-        continue
+      for (const line of raw.split(/\r?\n/)) {
+        if (line.startsWith("\x1f")) {
+          currentTs = Number(line.slice(1).trim())
+          commitCount++
+          continue
+        }
+        const file = line.trim()
+        if (file.length === 0 || currentTs === 0) continue
+        const existing = timestamps.get(file)
+        // --since walks newest-first: first touch wins; max() is belt-and-braces.
+        if (existing === undefined || currentTs > existing) timestamps.set(file, currentTs)
       }
-      const file = line.trim()
-      if (file.length === 0 || currentTs === 0) continue
-      const existing = timestamps.get(file)
-      // --since walks newest-first: first touch wins; max() is belt-and-braces.
-      if (existing === undefined || currentTs > existing) timestamps.set(file, currentTs)
-    }
 
-    const durationMs = Date.now() - startedAt
-    const result: FileTouchTimestamps = {
-      ok: true,
-      timestamps,
-      commitCount,
-      truncated: commitCount >= maxCommits,
-      durationMs,
-      cached: false,
-      slow: durationMs >= GIT_SLOW_WALK_MS,
-    }
-    if (head) {
-      const now = Date.now()
-      touchCache.set(cwd, { head, sinceIso, maxCommits, at: now, result })
-      pruneTouchCache(now)
-      if (options.cache) {
-        try {
-          await options.cache.set(gitWalkCacheKey(cwd), {
-            version: GIT_WALK_CACHE_VERSION,
-            head,
-            sinceIso,
-            maxCommits,
-            at: now,
-            commitCount,
-            truncated: result.truncated,
-            slow: result.slow,
-            timestamps: [...timestamps],
-          })
-        } catch {
-          // The durable cache is an optimization; never fail the probe for it.
+      const durationMs = Date.now() - startedAt
+      const result: FileTouchTimestamps = {
+        ok: true,
+        timestamps,
+        commitCount,
+        truncated: commitCount >= maxCommits,
+        durationMs,
+        cached: false,
+        slow: durationMs >= GIT_SLOW_WALK_MS,
+      }
+      if (head) {
+        const now = Date.now()
+        const previous = touchCache.get(cwd)
+        const keepWider =
+          previous !== undefined &&
+          previous.head === head &&
+          previous.maxCommits === maxCommits &&
+          now - previous.at <= TOUCH_CACHE_TTL_MS &&
+          windowCovers(previous.sinceIso, sinceIso)
+        if (!keepWider) {
+          touchCache.set(cwd, { head, sinceIso, maxCommits, at: now, result })
+          pruneTouchCache(now)
+        }
+        if (options.cache) {
+          try {
+            await options.cache.set(gitWalkCacheKey(cwd), {
+              version: GIT_WALK_CACHE_VERSION,
+              head,
+              sinceIso,
+              maxCommits,
+              at: now,
+              commitCount,
+              truncated: result.truncated,
+              slow: result.slow,
+              timestamps: [...timestamps],
+            })
+          } catch {
+            // The durable cache is an optimization; never fail the probe for it.
+          }
         }
       }
+      return result
+    } catch (error) {
+      const durationMs = Date.now() - startedAt
+      return {
+        ok: false,
+        timestamps: new Map(),
+        commitCount: 0,
+        truncated: false,
+        durationMs,
+        cached: false,
+        slow: durationMs >= GIT_SLOW_WALK_MS,
+        error: String(error),
+      }
     }
-    return result
-  } catch (error) {
-    const durationMs = Date.now() - startedAt
-    return {
-      ok: false,
-      timestamps: new Map(),
-      commitCount: 0,
-      truncated: false,
-      durationMs,
-      cached: false,
-      slow: durationMs >= GIT_SLOW_WALK_MS,
-      error: String(error),
-    }
+  })()
+
+  if (!head) return await walk
+
+  const pending: PendingWalk = { cwd, head, sinceIso, maxCommits, promise: walk }
+  pendingWalks.push(pending)
+  try {
+    return await walk
+  } finally {
+    const index = pendingWalks.indexOf(pending)
+    if (index >= 0) pendingWalks.splice(index, 1)
   }
 }
 

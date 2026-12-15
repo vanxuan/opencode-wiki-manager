@@ -731,6 +731,119 @@ test("lintWiki passes the durable cache to staleness", async (t) => {
   assert.equal(second.staleness.git.repos[0]?.cached, true)
 })
 
+test("a cached walk from an earlier window covers a later focus window", async (t) => {
+  const fixture = makeRepo()
+  if (!fixture) {
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
+  clearGitCache()
+
+  const storage = memoryStorage()
+  const cache = createGitWalkCache(storage)
+  assert.ok(cache)
+  const wide = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
+  assert.equal(wide.ok, true)
+  assert.equal(wide.cached, false)
+
+  const narrow = await getFileTouchTimestamps(fixture.root, "2025-06-01", 500, { cache })
+  assert.equal(narrow.ok, true)
+  assert.equal(narrow.cached, true)
+  assert.equal(narrow.commitCount, wide.commitCount)
+  assert.deepEqual([...narrow.timestamps], [...wide.timestamps])
+
+  clearGitCache()
+  const durable = await getFileTouchTimestamps(fixture.root, "2025-06-01", 500, { cache })
+  assert.equal(durable.ok, true)
+  assert.equal(durable.cached, true)
+  assert.equal(durable.commitCount, wide.commitCount)
+})
+
+test("a stale durable cache keeps the wider walk when a narrower one writes", async () => {
+  const storage = memoryStorage()
+  const cache = createGitWalkCache(storage)
+  assert.ok(cache)
+  const entry = (sinceIso: string, maxCommits: number): GitWalkCacheEntry => ({
+    version: GIT_WALK_CACHE_VERSION,
+    head: "head",
+    sinceIso,
+    maxCommits,
+    at: Date.now(),
+    commitCount: 3,
+    truncated: false,
+    slow: false,
+    timestamps: [],
+  })
+  const key = "git-walk.v1.wider-test"
+
+  await cache.set(key, entry("2025-01-01", 500))
+  await cache.set(key, entry("2025-06-01", 500))
+  const kept = await cache.get(key)
+  assert.equal(kept?.sinceIso, "2025-01-01")
+
+  await cache.set(key, entry("2025-06-01", 100))
+  const replaced = await cache.get(key)
+  assert.equal(replaced?.sinceIso, "2025-06-01")
+  assert.equal(replaced?.maxCommits, 100)
+})
+
+test("parallel history walks coalesce into one git invocation", async (t) => {
+  const fixture = makeRepo()
+  if (!fixture) {
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
+  clearGitCache()
+
+  const base = memoryStorage()
+  const writes: string[] = []
+  const storage = {
+    ...base,
+    async set(key: string, value: unknown): Promise<void> {
+      writes.push(key)
+      await base.set(key, value)
+    },
+  }
+  const cache = createGitWalkCache(storage)
+  assert.ok(cache)
+
+  const [first, second] = await Promise.all([
+    getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache }),
+    getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache }),
+  ])
+  assert.equal(first.ok, true)
+  assert.equal(second.ok, true)
+  assert.deepEqual([...first.timestamps], [...second.timestamps])
+  assert.equal([first, second].filter((result) => result.cached).length, 1)
+  assert.equal(writes.filter((key) => key === gitWalkCacheKey(fixture.root)).length, 1)
+})
+
+test("sequential focused lints with different review windows reuse the walk", async (t) => {
+  const fixture = makeRepo()
+  if (!fixture) {
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
+  clearGitCache()
+
+  const older = await lintWiki(fixture.wikiDir, fixture.root, { page: "entities/fresh" })
+  assert.equal(older.staleness.git.cached, 0)
+  const newer = await lintWiki(fixture.wikiDir, fixture.root, { page: "entities/stale" })
+  assert.ok(newer.staleness.git.cached >= 1)
+  assert.equal(newer.staleness.git.repos[0]?.cached, true)
+
+  clearGitCache()
+  const narrowFirst = await lintWiki(fixture.wikiDir, fixture.root, { page: "entities/stale" })
+  assert.equal(narrowFirst.staleness.git.cached, 0)
+  const wideSecond = await lintWiki(fixture.wikiDir, fixture.root, { page: "entities/fresh" })
+  assert.equal(wideSecond.staleness.git.cached, 0)
+  const narrowAgain = await lintWiki(fixture.wikiDir, fixture.root, { page: "entities/stale" })
+  assert.ok(narrowAgain.staleness.git.cached >= 1)
+})
+
 test("explicit sourceRoots resolve logical refs outside discovery", async (t) => {
   const base = mkdtempSync(path.join(os.tmpdir(), "wiki-manager-roots-"))
   const canonical = path.join(base, "canonical")
