@@ -218,6 +218,57 @@ test("updateIndexContent inserts under the matching directory heading and update
   assert.match(emDash.content, /- \[\[wiki\/concepts\/a\]\] - New\./)
 })
 
+test("updateIndexContent collapses duplicate catalog entries for the same page", () => {
+  const index = [
+    "# Wiki",
+    "",
+    "## Concepts",
+    "",
+    "- [[wiki/concepts/a]] - Old summary.",
+    "- [[wiki/concepts/b]] - B.",
+    "- [[wiki/concepts/a]] - Stale twin.",
+    "",
+  ].join("\n")
+  const updated = updateIndexContent(index, { page: "concepts/a", summary: "New." })
+  assert.equal(updated.action, "updated")
+  assert.equal(updated.collapsed, 1)
+  assert.equal(updated.content.match(/\[\[wiki\/concepts\/a\]\]/g)?.length, 1)
+  assert.match(updated.content, /- \[\[wiki\/concepts\/a\]\] - New\.\n- \[\[wiki\/concepts\/b\]\] - B\.\n/)
+  assert.doesNotMatch(updated.content, /Stale twin/)
+
+  // The canonical line already matches, but the duplicate still needs removal.
+  const sameSummary = updateIndexContent(updated.content, { page: "concepts/a", summary: "New." })
+  assert.equal(sameSummary.action, "unchanged")
+  assert.equal(sameSummary.collapsed, 0)
+
+  const twin = "- [[wiki/concepts/a]] - New.\n- [[wiki/concepts/a]] - New.\n"
+  const collapsedSame = updateIndexContent(twin, { page: "concepts/a", summary: "New." })
+  assert.equal(collapsedSame.action, "updated")
+  assert.equal(collapsedSame.collapsed, 1)
+  assert.equal(collapsedSame.content, "- [[wiki/concepts/a]] - New.\n")
+})
+
+test("writeWikiPage warns when it collapses a duplicate index entry", () => {
+  const dir = makeWiki()
+  const indexPath = path.join(dir, "index.md")
+  writeFileSync(
+    indexPath,
+    `${read(dir, "index.md")}- [[wiki/concepts/existing]] - A stale duplicate.\n`,
+    "utf8",
+  )
+  const result = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/existing",
+    body: "Body.",
+    summary: "Existing page.",
+    today: "2026-12-07",
+  })
+  assert.ok(result.warnings.some((warning) => /Collapsed 1 duplicate index\.md entry/.test(warning)))
+  const index = read(dir, "index.md")
+  assert.equal(index.match(/\[\[wiki\/concepts\/existing\]\]/g)?.length, 1)
+  assert.doesNotMatch(index, /stale duplicate/i)
+})
+
 test("appendLogContent appends one heading and its bullets", () => {
   const output = appendLogContent("# Wiki log\n", {
     date: "2026-12-07",

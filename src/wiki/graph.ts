@@ -85,6 +85,8 @@ export interface WikiGraph {
   dangling: DanglingLink[]
   /** Content pages not linked from `index.md`. */
   uncataloged: string[]
+  /** Content pages linked from `index.md` more than once (usually a merge artifact). */
+  duplicateCatalogEntries: string[]
   /** Links written in `index.md` that resolve to nothing. */
   indexEntriesMissingFile: DanglingLink[]
   /** Content pages with no frontmatter block at all. */
@@ -194,6 +196,7 @@ const EMPTY_GRAPH: WikiGraph = {
   orphans: [],
   dangling: [],
   uncataloged: [],
+  duplicateCatalogEntries: [],
   indexEntriesMissingFile: [],
   pagesMissingFrontmatter: [],
   frontmatterIssues: [],
@@ -274,6 +277,10 @@ export function buildWikiGraph(wikiDir: string, options: WikiGraphOptions = {}):
   const edges: { from: string; to: string }[] = []
   const dangling: DanglingLink[] = []
   const indexEntriesMissingFile: DanglingLink[] = []
+  const indexLinkCounts = new Map<string, number>()
+  const countIndexLink = (target: string) => {
+    indexLinkCounts.set(target, (indexLinkCounts.get(target) ?? 0) + 1)
+  }
 
   for (const node of nodes.values()) {
     for (const link of node.parsed.links) {
@@ -294,6 +301,7 @@ export function buildWikiGraph(wikiDir: string, options: WikiGraphOptions = {}):
       }
       node.outbound.push(target)
       edges.push({ from: node.id, to: target })
+      if (node.id === "index") countIndexLink(target)
     }
   }
 
@@ -314,7 +322,10 @@ export function buildWikiGraph(wikiDir: string, options: WikiGraphOptions = {}):
       const target = resolveLinkTarget(raw, idIndex, basenameIndex)
       if (target) {
         const toNode = nodes.get(target)
-        if (toNode) toNode.cataloged = true
+        if (toNode) {
+          toNode.cataloged = true
+          countIndexLink(target)
+        }
       } else {
         const entry = { fromId: "index", raw, target: normalizePageId(raw) }
         indexEntriesMissingFile.push(entry)
@@ -338,6 +349,11 @@ export function buildWikiGraph(wikiDir: string, options: WikiGraphOptions = {}):
     }
   }
 
+  const duplicateCatalogEntries = [...indexLinkCounts.entries()]
+    .filter(([id, count]) => count > 1 && nodes.get(id)?.isContent === true)
+    .map(([id]) => id)
+    .sort()
+
   for (const node of nodes.values()) node.inbound.sort()
   orphans.sort()
   uncataloged.sort()
@@ -349,6 +365,7 @@ export function buildWikiGraph(wikiDir: string, options: WikiGraphOptions = {}):
     orphans,
     dangling,
     uncataloged,
+    duplicateCatalogEntries,
     indexEntriesMissingFile,
     pagesMissingFrontmatter,
     frontmatterIssues,

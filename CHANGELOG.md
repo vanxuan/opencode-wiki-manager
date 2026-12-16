@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.6 - 2026-12-16
+
+- Collapse duplicate `index.md` catalog lines for the same page when
+  `wiki_ingest` rewrites its catalog entry. Git merges that touch both
+  branches' `index.md` can leave two lines for one page; only the first was
+  updated before, leaving the second stale. The write now removes the later
+  copies and reports a `Collapsed N duplicate index.md entry(s)` warning.
+- `wiki_lint` and `wiki_graph` (overview) report content pages cataloged more
+  than once in `index.md` as `duplicateCatalogEntries` / `duplicateIndexEntries`
+  and include the duplicate page ids in lint findings and debug metadata.
+
 ## 0.3.5 - 2026-12-15
 
 - Reuse a cached git-history walk when it started earlier than the requested

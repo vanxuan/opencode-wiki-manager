@@ -54,6 +54,7 @@ export interface WikiLintReport {
   orphans: string[]
   dangling: WikiGraph["dangling"]
   uncataloged: string[]
+  duplicateCatalogEntries: WikiGraph["duplicateCatalogEntries"]
   indexEntriesMissingFile: WikiGraph["indexEntriesMissingFile"]
   pagesMissingFrontmatter: string[]
   frontmatterIssues: { id: string; message: string }[]
@@ -99,6 +100,7 @@ export async function lintWiki(
       orphans: [],
       dangling: [],
       uncataloged: [],
+      duplicateCatalogEntries: [],
       indexEntriesMissingFile: [],
       pagesMissingFrontmatter: [],
       frontmatterIssues: [],
@@ -151,6 +153,7 @@ export async function lintWiki(
     graph.orphans.length +
     graph.dangling.length +
     graph.uncataloged.length +
+    graph.duplicateCatalogEntries.length +
     graph.pagesMissingFrontmatter.length +
     graph.frontmatterIssues.length +
     counts.stale +
@@ -169,6 +172,7 @@ export async function lintWiki(
     orphans: graph.orphans,
     dangling: graph.dangling,
     uncataloged: graph.uncataloged,
+    duplicateCatalogEntries: graph.duplicateCatalogEntries,
     indexEntriesMissingFile: graph.indexEntriesMissingFile,
     pagesMissingFrontmatter: graph.pagesMissingFrontmatter,
     frontmatterIssues: graph.frontmatterIssues,
@@ -303,6 +307,13 @@ export function formatLintReport(report: WikiLintReport, cap = 25): string {
   )
   if (report.uncataloged.length > 0) {
     lines.push(`    ${cappedList(report.uncataloged, cap)}`)
+  }
+
+  if (report.duplicateCatalogEntries.length > 0) {
+    lines.push(
+      `- **Duplicate index entries** (page cataloged more than once): ${report.duplicateCatalogEntries.length}`,
+    )
+    lines.push(`    ${cappedList(report.duplicateCatalogEntries, cap)}`)
   }
 
   if (report.indexEntriesMissingFile.length > 0) {

@@ -185,6 +185,40 @@ test("graph catalogs standard markdown links in index.md", (t) => {
   assert.equal(graph.indexEntriesMissingFile.length, 1)
 })
 
+test("graph reports duplicate index catalog entries", (t) => {
+  const root = fixture({
+    "index.md": page("Index", [], "2026-11-01", [
+      "[[entities/a]]",
+      "[[entities/a]] - stale twin",
+      "[B](entities/b.md)",
+      "[B again](entities/b.md)",
+      "[[entities/c]]",
+    ]),
+    "entities/a.md": page("A", [], "2026-11-01", []),
+    "entities/b.md": page("B", [], "2026-11-01", []),
+    "entities/c.md": page("C", [], "2026-11-01", []),
+  })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const graph = buildWikiGraph(root, { maxPages: 50 })
+  assert.deepEqual(graph.duplicateCatalogEntries, ["entities/a", "entities/b"])
+  assert.equal(graph.uncataloged.length, 0)
+})
+
+test("lint reports duplicate index catalog entries as a finding", async (t) => {
+  const root = fixture({
+    "index.md": page("Index", [], "2026-11-01", ["[[entities/a]]", "[[entities/a]] - twin"]),
+    "entities/a.md": page("A", [], "2026-11-01", []),
+  })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const report = await lintWiki(root, root, { maxPages: 50 })
+  assert.deepEqual(report.duplicateCatalogEntries, ["entities/a"])
+  assert.ok(report.findingCount >= 1)
+  assert.match(formatLintReport(report), /Duplicate index entries.*: 1/)
+  assert.match(formatLintReport(report), /`entities\/a`/)
+})
+
 test("status reports layout, latest log entry, and missing wikis", (t) => {
   const root = fixture({
     "wiki/index.md": page("Index", [], "2026-11-01", ["[[entities/a]]"]),

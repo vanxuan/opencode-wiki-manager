@@ -205,20 +205,38 @@ function indexHeading(id: string): string {
 export function updateIndexContent(
   content: string,
   entry: { page: string; summary: string },
-): { content: string; action: "inserted" | "updated" | "unchanged" } {
+): { content: string; action: "inserted" | "updated" | "unchanged"; collapsed: number } {
   const lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")
   const prefix = content.includes("[[wiki/") ? "wiki/" : ""
   const link = `[[${prefix}${entry.page}]]`
   const next = `- ${link} - ${cleanSummary(entry.summary)}`
   const matcher = /^\s*[-*]\s+\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\](?:\s+[-–—:]\s*(.*))?\s*$/
 
+  const matches: number[] = []
   for (let index = 0; index < lines.length; index += 1) {
     const match = matcher.exec(lines[index]!)
     if (!match) continue
     if (normalizePageId(match[1]!) !== entry.page) continue
-    if (lines[index] === next) return { content, action: "unchanged" }
-    lines[index] = next
-    return { content: `${lines.join("\n").replace(/\n+$/, "")}\n`, action: "updated" }
+    matches.push(index)
+  }
+  if (matches.length > 0) {
+    // Git merges can leave the same catalog line twice. Update the first and
+    // drop the later copies so a write self-heals the duplicate instead of
+    // leaving a stale twin behind.
+    const first = matches[0]!
+    const collapsed = matches.length - 1
+    if (collapsed === 0 && lines[first] === next) {
+      return { content, action: "unchanged", collapsed: 0 }
+    }
+    lines[first] = next
+    for (let index = matches.length - 1; index >= 1; index -= 1) {
+      lines.splice(matches[index]!, 1)
+    }
+    return {
+      content: `${lines.join("\n").replace(/\n+$/, "")}\n`,
+      action: "updated",
+      collapsed,
+    }
   }
 
   const heading = `## ${indexHeading(entry.page)}`
@@ -226,7 +244,7 @@ export function updateIndexContent(
   if (headingAt < 0) {
     const trimmed = lines.join("\n").trimEnd()
     const block = `\n\n${heading}\n\n${next}`
-    return { content: `${trimmed}${block}\n`, action: "inserted" }
+    return { content: `${trimmed}${block}\n`, action: "inserted", collapsed: 0 }
   }
 
   let nextHeading = headingAt + 1
@@ -235,7 +253,7 @@ export function updateIndexContent(
   while (insertAt > headingAt + 1 && lines[insertAt - 1]!.trim().length === 0) insertAt -= 1
   lines.splice(insertAt, 0, next)
   if (insertAt === nextHeading && nextHeading < lines.length) lines.splice(insertAt + 1, 0, "")
-  return { content: `${lines.join("\n").replace(/\n+$/, "")}\n`, action: "inserted" }
+  return { content: `${lines.join("\n").replace(/\n+$/, "")}\n`, action: "inserted", collapsed: 0 }
 }
 
 /** Append one timeline entry. Pure and idempotent at the file-format level. */
@@ -456,6 +474,11 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
   const indexPath = path.join(path.resolve(input.wikiDir), "index.md")
   const indexContent = existsSync(indexPath) ? readFileSync(indexPath, "utf-8") : "# Wiki index\n"
   const index = updateIndexContent(indexContent, { page: id, summary })
+  if (index.collapsed > 0) {
+    warnings.push(
+      `Collapsed ${index.collapsed} duplicate index.md entr${index.collapsed === 1 ? "y" : "ies"} for "${id}".`,
+    )
+  }
 
   const logEnabled = input.log !== false && action !== "unchanged"
   const log = input.log === false ? undefined : input.log ?? {}

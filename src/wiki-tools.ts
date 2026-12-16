@@ -292,7 +292,7 @@ function graphTool(config: WikiToolsConfig): ToolInfo {
           .map(([directory, count]) => `${directory}/${count}`)
           .join(", ")}`,
         `Links: outbound ${[...graph.pages.values()].reduce((sum, node) => sum + node.outbound.length, 0)} | inbound-median degree ${median} | most linked: ${hub ? `\`${hub.id}\` (${hub.inbound.length}x)` : "-"}`,
-        `Health: orphans ${graph.orphans.length} | dangling ${graph.dangling.length} | uncataloged ${graph.uncataloged.length} | missing frontmatter ${graph.pagesMissingFrontmatter.length}`,
+        `Health: orphans ${graph.orphans.length} | dangling ${graph.dangling.length} | uncataloged ${graph.uncataloged.length} | duplicate index ${graph.duplicateCatalogEntries.length} | missing frontmatter ${graph.pagesMissingFrontmatter.length}`,
         graph.orphans.length > 0
           ? `Orphans: ${graph.orphans
               .slice(0, 15)
@@ -318,6 +318,7 @@ function graphTool(config: WikiToolsConfig): ToolInfo {
           orphans: graph.orphans.length,
           dangling: graph.dangling.length,
           uncataloged: graph.uncataloged.length,
+          duplicateIndexEntries: graph.duplicateCatalogEntries.length,
         },
       }
     },
@@ -430,6 +431,7 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
         orphans: report.orphans.length,
         dangling: report.dangling.length,
         uncataloged: report.uncataloged.length,
+        duplicateIndexEntries: report.duplicateCatalogEntries.length,
         refs: refs.length,
         refsByMtime: refs.filter((ref) => ref.datedBy === "mtime").length,
         missingRefs: refs.filter((ref) => ref.state === "missing").length,
@@ -459,6 +461,7 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
         for (const id of report.emptyRefs) ids.add(id)
         for (const id of report.orphans) ids.add(id)
         for (const id of report.uncataloged) ids.add(id)
+        for (const id of report.duplicateCatalogEntries) ids.add(id)
         for (const id of report.pagesMissingFrontmatter) ids.add(id)
         for (const issue of report.frontmatterIssues) ids.add(issue.id)
         for (const dangling of report.dangling) ids.add(dangling.fromId)
