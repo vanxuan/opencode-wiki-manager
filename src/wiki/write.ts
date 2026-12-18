@@ -210,30 +210,45 @@ export function updateIndexContent(
   const prefix = content.includes("[[wiki/") ? "wiki/" : ""
   const link = `[[${prefix}${entry.page}]]`
   const next = `- ${link} - ${cleanSummary(entry.summary)}`
-  const matcher = /^\s*[-*]\s+\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\](?:\s+[-–—:]\s*(.*))?\s*$/
-
-  const matches: number[] = []
-  for (let index = 0; index < lines.length; index += 1) {
-    const match = matcher.exec(lines[index]!)
-    if (!match) continue
-    if (normalizePageId(match[1]!) !== entry.page) continue
-    matches.push(index)
+  const wikilinkMatcher = /^\s*[-*]\s+\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\](?:\s+[-–—:]\s*(.*))?\s*$/
+  const markdownMatcher = /^\s*[-*]\s+\[[^\]]*\]\((?!https?:|mailto:|#)([^)\s#]+?\.(?:md|markdown))(?:#[^)\s]*)?(?:\s+["'][^"']*["'])?\)(?:\s+[-–—:]\s*(.*))?\s*$/
+  const lineMatchesPage = (line: string): boolean => {
+    const wiki = wikilinkMatcher.exec(line)
+    if (wiki && normalizePageId(wiki[1]!) === entry.page) return true
+    const markdown = markdownMatcher.exec(line)
+    return markdown !== null && normalizePageId(markdown[1]!) === entry.page
   }
-  if (matches.length > 0) {
+
+  // Older indexes use standard `[Title](page.md)` entries whose summaries wrap
+  // over indented continuation lines. Match the whole block so a rewrite does
+  // not leave stale continuation text behind or insert a duplicate line.
+  const blocks: { start: number; end: number }[] = []
+  for (let index = 0; index < lines.length; index += 1) {
+    if (!lineMatchesPage(lines[index]!)) continue
+    let end = index + 1
+    while (end < lines.length && /^\s+\S/.test(lines[end]!)) end += 1
+    blocks.push({ start: index, end })
+    index = end - 1
+  }
+  if (blocks.length > 0) {
     // Git merges can leave the same catalog line twice. Update the first and
     // drop the later copies so a write self-heals the duplicate instead of
     // leaving a stale twin behind.
-    const first = matches[0]!
-    const collapsed = matches.length - 1
-    if (collapsed === 0 && lines[first] === next) {
+    const first = blocks[0]!
+    const collapsed = blocks.length - 1
+    if (collapsed === 0 && first.end === first.start + 1 && lines[first.start] === next) {
       return { content, action: "unchanged", collapsed: 0 }
     }
-    lines[first] = next
-    for (let index = matches.length - 1; index >= 1; index -= 1) {
-      lines.splice(matches[index]!, 1)
+    const result: string[] = []
+    let cursor = 0
+    for (const [index, block] of blocks.entries()) {
+      result.push(...lines.slice(cursor, block.start))
+      if (index === 0) result.push(next)
+      cursor = block.end
     }
+    result.push(...lines.slice(cursor))
     return {
-      content: `${lines.join("\n").replace(/\n+$/, "")}\n`,
+      content: `${result.join("\n").replace(/\n+$/, "")}\n`,
       action: "updated",
       collapsed,
     }

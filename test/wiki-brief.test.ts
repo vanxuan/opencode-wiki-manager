@@ -100,6 +100,8 @@ test("freshness none does not add a git freshness line", async () => {
   const dir = makeWiki()
   const brief = await buildWikiBrief({ ...input(dir), paths: ["src/checkout.ts"], freshness: "none" })
   assert.doesNotMatch(brief.text, /Freshness:/)
+  assert.equal(brief.freshness, "none")
+  assert.equal(brief.freshMs, undefined)
 })
 
 test("no match explains capture rather than dumping pages", async () => {

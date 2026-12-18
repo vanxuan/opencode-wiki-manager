@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.7 - 2026-12-18
+
+- Recognize standard `[Title](page.md)` index catalog entries, including
+  summaries wrapped across indented continuation lines, when `wiki_ingest`
+  updates `index.md`. Since 0.3.6 only `[[wikilink]]` lines matched, so an
+  append to a page cataloged in the older markdown style inserted a second
+  line (`index: "inserted"`) instead of updating the existing entry; the
+  rewrite now replaces the whole entry block and collapses any duplicate.
+- `wiki_context` tool records include `freshness`, and when `freshness: "top"`
+  runs git they add `freshMs`, `freshGitMs`, and `freshCached` so a slow brief
+  can be attributed in the debug log.
+
 ## 0.3.6 - 2026-12-16
 
 - Collapse duplicate `index.md` catalog lines for the same page when

@@ -248,6 +248,37 @@ test("updateIndexContent collapses duplicate catalog entries for the same page",
   assert.equal(collapsedSame.content, "- [[wiki/concepts/a]] - New.\n")
 })
 
+test("updateIndexContent matches wrapped markdown catalog entries and collapses duplicates", () => {
+  const index = [
+    "# Wiki",
+    "",
+    "## Entities",
+    "",
+    "- [Guidance Search](entities/guidance-search.md) — search entry",
+    "  points while navigating, Places `locationBias`, no-surprise mic",
+    "  policy, along-route quick chips.",
+    "- [Other](entities/other.md) - Other page.",
+    "- [[entities/guidance-search]] - Inserted duplicate.",
+    "",
+  ].join("\n")
+
+  const updated = updateIndexContent(index, { page: "entities/guidance-search", summary: "New summary." })
+  assert.equal(updated.action, "updated")
+  assert.equal(updated.collapsed, 1)
+  assert.equal(updated.content.match(/guidance-search/g)?.length, 1)
+  assert.match(updated.content, /- \[\[entities\/guidance-search\]\] - New summary\./)
+  assert.doesNotMatch(updated.content, /points while navigating|Inserted duplicate/)
+  assert.match(updated.content, /- \[Other\]\(entities\/other\.md\) - Other page\./)
+
+  const single = updateIndexContent(
+    "- [Voice Chat](concepts/voice-chat-guidance-flow.md) - hands-free\n  details here.\n",
+    { page: "concepts/voice-chat-guidance-flow", summary: "Fresh." },
+  )
+  assert.equal(single.action, "updated")
+  assert.equal(single.collapsed, 0)
+  assert.equal(single.content, "- [[concepts/voice-chat-guidance-flow]] - Fresh.\n")
+})
+
 test("writeWikiPage warns when it collapses a duplicate index entry", () => {
   const dir = makeWiki()
   const indexPath = path.join(dir, "index.md")

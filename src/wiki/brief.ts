@@ -33,6 +33,12 @@ export interface WikiBriefResult {
   hits: WikiSearchHit[]
   missingPaths: string[]
   tokens: number
+  /** Requested freshness mode, logged so slow briefs are attributable. */
+  freshness: "none" | "top"
+  /** Wall-clock and git time spent on the optional freshness probe. */
+  freshMs?: number
+  freshGitMs?: number
+  freshCached?: number
 }
 
 const GOTCHA = /gotcha|decision|constraint|pitfall|tradeoff|lesson|limitation/i
@@ -147,7 +153,12 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
   ]
   blocks.push(`Health: ${health.join(" | ")}`)
 
-  if (input.freshness === "top" && topIds.size > 0) {
+  const freshness: "none" | "top" = input.freshness === "top" ? "top" : "none"
+  let freshMs: number | undefined
+  let freshGitMs: number | undefined
+  let freshCached: number | undefined
+  if (freshness === "top" && topIds.size > 0) {
+    const freshStartedAt = Date.now()
     try {
       const stale = await computeStaleness(input.graph, input.workspace, {
         resolver: input.resolver,
@@ -155,9 +166,13 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
         maxCommits: 100,
         ...(input.gitCache ? { gitCache: input.gitCache } : {}),
       })
+      freshMs = Date.now() - freshStartedAt
+      freshGitMs = stale.git.gitMs
+      freshCached = stale.git.cached
       const states = stale.pages.map((page) => `${page.id}: ${page.state}`)
       if (states.length > 0) blocks.push(`Freshness: ${states.join(" | ")}`)
     } catch {
+      freshMs = Date.now() - freshStartedAt
       blocks.push("Freshness: unavailable (git probe failed).")
     }
   }
@@ -174,5 +189,14 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
   let text = kept.join("\n\n")
   if (kept.length < blocks.length) text += "\n\n_(brief truncated to budget)_"
 
-  return { text, hits, missingPaths, tokens: tokens(text) }
+  return {
+    text,
+    hits,
+    missingPaths,
+    tokens: tokens(text),
+    freshness,
+    ...(freshMs !== undefined ? { freshMs } : {}),
+    ...(freshGitMs !== undefined ? { freshGitMs } : {}),
+    ...(freshCached !== undefined ? { freshCached } : {}),
+  }
 }

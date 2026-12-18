@@ -88,6 +88,10 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
           tokens: brief.tokens,
           hits: brief.hits.length,
           missingPaths: brief.missingPaths.length,
+          freshness: brief.freshness,
+          ...(brief.freshMs !== undefined ? { freshMs: brief.freshMs } : {}),
+          ...(brief.freshGitMs !== undefined ? { freshGitMs: brief.freshGitMs } : {}),
+          ...(brief.freshCached !== undefined ? { freshCached: brief.freshCached } : {}),
           ...(config.logFindingIds ? { pageIds: brief.hits.map((hit) => hit.page) } : {}),
         },
       }
