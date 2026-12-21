@@ -181,6 +181,50 @@ test("a logical sourceRef that escapes its root is rejected", () => {
   )
 })
 
+test("missing sourceRefs suggest a nearby existing path or logical root", () => {
+  const dir = makeWiki()
+  const base = mkdtempSync(path.join(tmpdir(), "wiki-write-suggest-"))
+  const workspace = path.join(base, "workspace")
+  mkdirSync(path.join(workspace, "src", "app"), { recursive: true })
+  writeFileSync(path.join(workspace, "src", "app", "page.tsx"), "export default 1\n")
+  mkdirSync(path.join(base, "magento", "app", "code", "Acme"), { recursive: true })
+  writeFileSync(path.join(base, "magento", "app", "code", "Acme", "X.php"), "<?php\n")
+  const resolver = createSourceResolver({ workspace, canonical: workspace })
+  const result = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/suggest",
+    title: "Suggest",
+    sourceRefs: [
+      "workspace:web/src/app/page.tsx",
+      "web/src/app/page.tsx:12-14",
+      "magento/app/code/Acme/X.php",
+      "workspace:bff/internal/missing.go",
+    ],
+    body: "Body.",
+    resolver,
+    knownPages: new Set(),
+  })
+
+  assert.equal(result.action, "created")
+  assert.ok(result.warnings.some(
+    (warning) => warning.includes('"workspace:web/src/app/page.tsx"')
+      && warning.includes('Did you mean "workspace:src/app/page.tsx"?'),
+  ))
+  assert.ok(result.warnings.some(
+    (warning) => warning.includes('"web/src/app/page.tsx:12-14"')
+      && warning.includes('Did you mean "workspace:src/app/page.tsx:12-14"?'),
+  ))
+  assert.ok(result.warnings.some(
+    (warning) => warning.includes('"magento/app/code/Acme/X.php"')
+      && warning.includes('Did you mean "magento:app/code/Acme/X.php"?'),
+  ))
+  assert.ok(result.warnings.some(
+    (warning) => warning.includes('"workspace:bff/internal/missing.go"')
+      && warning.includes("does not exist yet.")
+      && !warning.includes("Did you mean"),
+  ))
+})
+
 test("allowDangling records a warning instead of failing", () => {
   const dir = makeWiki()
   const result = writeWikiPage({

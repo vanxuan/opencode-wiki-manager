@@ -291,6 +291,33 @@ export function appendLogContent(
   return `${base}\n${block}\n`
 }
 
+/**
+ * Suggest a nearby ref when a sourceRef is missing: promote a leading segment
+ * to a logical root (`magento/app/...` -> `magento:app/...`) or drop a
+ * redundant leading directory inside the same root (`workspace:web/src/...` ->
+ * `workspace:src/...`). Only propose a candidate whose file exists.
+ */
+function suggestSourceRef(raw: string, resolver: SourceResolver): string | undefined {
+  const parsed = parseSourceRef(raw)
+  const lineSuffix = /:\d+(?:-\d+)?$/.exec(raw)?.[0] ?? ""
+  const segments = parsed.rel.split("/").filter(Boolean)
+  if (segments.length < 2) return undefined
+  const [first, ...rest] = segments
+  const suffix = `${rest.join("/")}${lineSuffix}`
+  const candidates: string[] = []
+  if (parsed.kind === "relative") {
+    candidates.push(`${first}:${suffix}`, `workspace:${suffix}`)
+  } else if (parsed.kind === "logical" && parsed.root) {
+    candidates.push(`${parsed.root}:${suffix}`, `${first}:${suffix}`)
+  }
+  for (const candidate of candidates) {
+    if (candidate === raw) continue
+    const resolved = resolver.resolve(candidate)
+    if (resolved.portable && resolved.absPath && existsSync(resolved.absPath)) return candidate
+  }
+  return undefined
+}
+
 function validateSourceRefs(
   refs: string[],
   resolver: SourceResolver | undefined,
@@ -309,7 +336,10 @@ function validateSourceRefs(
       if (resolved.kind === "logical" && !resolved.absPath) {
         warnings.push(`sourceRef "${raw}" uses a root that is not available on this machine.`)
       } else if (resolved.absPath && !existsSync(resolved.absPath)) {
-        warnings.push(`sourceRef "${raw}" does not exist yet.`)
+        const suggestion = suggestSourceRef(raw, resolver)
+        warnings.push(
+          `sourceRef "${raw}" does not exist yet.${suggestion ? ` Did you mean "${suggestion}"?` : ""}`,
+        )
       }
     }
   }

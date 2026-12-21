@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.9 - 2026-12-21
+
+- `wiki_ingest` sourceRef warnings now suggest a nearby existing path when a
+  ref is missing. In the 2026-12-21 Magento container log, dry runs and real
+  ingests supplied `workspace:web/src/...` (the workspace root is `src/...`),
+  `bff/...` (a separate sibling `ecom-bff` checkout), and `magento/...` (a
+  sibling `magento` checkout); the warning only said `does not exist yet` and
+  the three appends to `headless-loyalty-points-history` kept eight broken refs
+  each time. The warning now appends `Did you mean "workspace:src/..."?` when
+  dropping a redundant first directory inside the same root exists, or
+  `Did you mean "magento:app/..."?` when promoting a first segment to a
+  logical root exists; line/range suffixes are preserved. Unknown roots and
+  refs with no nearby existing file keep the previous warning.
+- Validation: 126 tests on Node 24.23.0 (1 symlink test skipped on Windows),
+  typecheck clean; new test covers both suggestion forms, suffix preservation,
+  and no suggestion when no candidate exists.
+
 ## 0.3.8 - 2026-12-21
 
 - `wiki_search` and `wiki_context` tool records now include `graphCached` and
