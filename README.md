@@ -210,7 +210,7 @@ Cost is dominated by git: one bounded `git log` walk per repository, then a work
 
 ## Diagnostics
 
-`logLevel: "debug"` emits JSONL events: `resolved` (plugin version, settings source, `gitCache` availability), `enabled` (role, protocol, writes, tool count, `isCanonical`), `context hook` (one line per session per setup), `tool` (session id, duration, graph-cache fields, and bounded counts; never page text), `graph scan` (cache hit/miss and duration), and `command`. A thrown tool failure is a `warn` line with the tool, session, duration, and error. Lint tool lines add `missingRefs`/`unverifiedRefs` (ref counts, alongside the page counts) and `gitSlow`; `gitCached` includes durable hits after a reload. `wiki_status` tool lines expose `graphCached`/`graphMs`. `logMaxBytes` rotates to `.1`; `logFindingIds` adds page ids to finding metadata.
+`logLevel: "debug"` emits JSONL events: `resolved` (plugin version, settings source, `gitCache` availability), `enabled` (role, protocol, writes, tool count, `isCanonical`), `context hook` (one line per session per setup), `tool` (session id, duration, graph-cache fields, and bounded counts; never page text), `graph scan` (cache hit/miss and duration), and `command`. A thrown tool failure is a `warn` line with the tool, session, duration, and error. Lint tool lines add `missingRefs`/`unverifiedRefs` (ref counts, alongside the page counts) and `gitSlow`; `gitCached` includes durable hits after a reload. `wiki_status`, `wiki_search`, and `wiki_context` tool lines expose `graphCached`/`graphMs`, and `wiki_context` adds `freshness` plus `freshMs`/`freshGitMs`/`freshCached` when `freshness: "top"` runs git. `logMaxBytes` rotates to `.1`; `logFindingIds` adds page ids to finding metadata.
 
 ## Local development
 

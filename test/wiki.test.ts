@@ -627,6 +627,8 @@ test("wiki tools emit debug summaries and graph cache traces", async (t) => {
   await byName.get("wiki_graph")!.execute({ mode: "overview" }, context)
   await byName.get("wiki_graph")!.execute({ mode: "overview" }, context)
   await byName.get("wiki_status")!.execute({}, context)
+  await byName.get("wiki_search")!.execute({ query: "A" }, context)
+  await byName.get("wiki_context")!.execute({ query: "A" }, context)
   const lintResult = (await byName.get("wiki_lint")!.execute({}, context)) as {
     metadata?: Record<string, unknown>
   }
@@ -648,6 +650,14 @@ test("wiki tools emit debug summaries and graph cache traces", async (t) => {
   assert.equal(status?.details?.sessionID, "ses_1")
   assert.equal(typeof status?.details?.graphCached, "boolean")
   assert.equal(typeof status?.details?.graphMs, "number")
+
+  for (const tool of ["wiki_search", "wiki_context"]) {
+    const event = events.find(
+      (item) => item.message === "tool" && item.details?.tool === tool,
+    )
+    assert.equal(typeof event?.details?.graphCached, "boolean")
+    assert.equal(typeof event?.details?.graphMs, "number")
+  }
 
   const lint = events.find(
     (event) => event.message === "tool" && event.details?.tool === "wiki_lint",

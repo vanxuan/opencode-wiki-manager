@@ -66,7 +66,13 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
         return { content: "Provide a query, paths, or tags for the brief." }
       }
 
-      const graph = getWikiGraph(config.wikiDir, { maxPages: config.maxPages })
+      let graphTrace: { cached: boolean; durationMs: number } | undefined
+      const graph = getWikiGraph(config.wikiDir, {
+        maxPages: config.maxPages,
+        onTrace: (trace) => {
+          graphTrace = trace
+        },
+      })
       const brief = await buildWikiBrief({
         graph,
         displayDir: config.displayDir,
@@ -88,6 +94,9 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
           tokens: brief.tokens,
           hits: brief.hits.length,
           missingPaths: brief.missingPaths.length,
+          ...(graphTrace
+            ? { graphCached: graphTrace.cached, graphMs: graphTrace.durationMs }
+            : {}),
           freshness: brief.freshness,
           ...(brief.freshMs !== undefined ? { freshMs: brief.freshMs } : {}),
           ...(brief.freshGitMs !== undefined ? { freshGitMs: brief.freshGitMs } : {}),

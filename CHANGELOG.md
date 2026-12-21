@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.8 - 2026-12-21
+
+- `wiki_search` and `wiki_context` tool records now include `graphCached` and
+  `graphMs`, matching `wiki_status` and the `graph scan` lines from
+  `wiki_graph`/`wiki_lint`, so a cold first call (177 ms in the magento log)
+  can be told apart from search/brief work in the debug log.
+
 ## 0.3.7 - 2026-12-18
 
 - Recognize standard `[Title](page.md)` index catalog entries, including

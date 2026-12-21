@@ -66,12 +66,21 @@ export function searchTool(config: WikiToolsConfig): ToolInfo {
         return { content: "Provide at least one of: query, paths, tags." }
       }
 
-      const graph = getWikiGraph(config.wikiDir, { maxPages: config.maxPages })
+      let graphTrace: { cached: boolean; durationMs: number } | undefined
+      const graph = getWikiGraph(config.wikiDir, {
+        maxPages: config.maxPages,
+        onTrace: (trace) => {
+          graphTrace = trace
+        },
+      })
       const result = searchWiki(
         graph,
         { query, paths, tags, limit },
         { resolver: sourceResolver(config), workspace: config.workspace },
       )
+      const graphMeta = graphTrace
+        ? { graphCached: graphTrace.cached, graphMs: graphTrace.durationMs }
+        : {}
 
       if (format === "json") {
         return {
@@ -79,6 +88,7 @@ export function searchTool(config: WikiToolsConfig): ToolInfo {
           metadata: {
             hits: result.hits.length,
             terms: result.terms.length,
+            ...graphMeta,
             ...(config.logFindingIds ? { pageIds: result.hits.map((hit) => hit.page) } : {}),
           },
         }
@@ -94,6 +104,7 @@ export function searchTool(config: WikiToolsConfig): ToolInfo {
         metadata: {
           hits: result.hits.length,
           terms: result.terms.length,
+          ...graphMeta,
           ...(config.logFindingIds ? { pageIds: result.hits.map((hit) => hit.page) } : {}),
         },
       }
