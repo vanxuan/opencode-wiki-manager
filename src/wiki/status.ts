@@ -6,6 +6,7 @@ import { readFileSync, realpathSync } from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { getWikiGraph, type WikiGraphTrace } from "./graph.js"
+import type { SourceRootInfo } from "./source-refs.js"
 import type { WikiContentComparison } from "./sync.js"
 
 /** Structural status of one wiki. */
@@ -179,6 +180,7 @@ export function formatWikiStatus(
   displayDir: string,
   canonical?: WikiStatusCanonical,
   content?: WikiContentComparison,
+  roots?: SourceRootInfo[],
 ): string {
   if (!report.exists) {
     if (canonical?.exists) {
@@ -204,6 +206,16 @@ export function formatWikiStatus(
     report.latestLogEntry ? `- Latest log: \`${report.latestLogEntry}\`` : "- Latest log: no entries",
     `- Structure: orphans ${report.orphans} | dangling ${report.dangling} | uncataloged ${report.uncataloged} | missing frontmatter ${report.pagesMissingFrontmatter} | frontmatter issues ${report.frontmatterIssues}`,
   ]
+
+  if (roots && roots.length > 0) {
+    const listed = roots
+      .slice(0, 20)
+      .map((root) =>
+        root.dir ? `\`${root.name}\` (${root.source})` : `\`${root.name}\` (**unresolved**)`,
+      )
+      .join(", ")
+    lines.push(`- sourceRoots: ${listed}${roots.length > 20 ? ` (+${roots.length - 20} more)` : ""}`)
+  }
 
   if (report.aging) {
     const aging = report.aging

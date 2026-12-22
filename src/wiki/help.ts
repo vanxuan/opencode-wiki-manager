@@ -21,6 +21,7 @@ export function buildWikiHelp(topic: WikiHelpTopic, input: WikiPromptInput): str
         "Call `wiki_search` with a query, source paths, and/or tags.",
         "Path matches use the page's portable `sourceRefs`; they rank above prose.",
         "Results include page id, matched section, why, a short snippet, `lastReviewed`, and `rev`.",
+        "Search folds Latin/Vietnamese diacritics (`trạng thái` matches `trang thai`).",
         "Use `wiki_context` when you want a token-budgeted brief for the current task.",
         "`index.md` and `log.md` are never content-search results; use `wiki_log` for history.",
       ].join("\n")
@@ -32,15 +33,20 @@ export function buildWikiHelp(topic: WikiHelpTopic, input: WikiPromptInput): str
         "Prefer `tags` and portable `sourceRefs` (`workspace:path`, `canonical:path`, or a sibling package name).",
         "`reviewed: true` sets today's date; omit it on an update to preserve the existing date.",
         "Pass `expectedRev` from `wiki_search`/`wiki_context` when updating a page you did not just read.",
+        "Use `mode: \"append\"` with `appendTo: \"## Heading\"` to add to an existing section; a byte-identical block already present leaves the page unchanged.",
+        "Missing `sourceRefs` warn with a `Did you mean` hint when a nearby path exists; set `strictSourceRefs: true` (or in settings) to reject them instead.",
+        "Results include `suggestedLinks` (pages sharing sourceRefs/tags/title terms) so you can link related pages and avoid orphans.",
         "Use `dryRun: true` to validate without writing. Bodies with U+FFFD or dangling links are rejected unless explicitly allowed.",
       ].join("\n")
     case "health":
       return [
         "## Wiki health",
         "`wiki_lint` checks frontmatter, stale/dead refs, orphans, dangling links, index coverage, and encoding damage.",
-        "`wiki_status` reports layout and drift; `compare: \"content\"` hashes local and canonical pages in a worktree.",
+        "`wiki_status` reports layout, the logical `sourceRoots` table, and drift; `compare: \"content\"` hashes local and canonical pages in a worktree.",
         "Lint uses one bounded git walk per repository and caches by HEAD. It stays on demand.",
         "`wiki_context` does not run git unless `freshness: \"top\"` is requested.",
+        "A path with no wiki page falls back to path-term search and lists closest pages in the coverage-gap line.",
+        "`wiki_lint` reports dead refs with sourceRef suggestions and detected git renames, unresolved roots with sibling-checkout hints, focused-lint scope, and near-duplicate pages sharing the same sourceRefs.",
       ].join("\n")
     case "roles":
       return [

@@ -21,11 +21,12 @@ import {
   getFileTouchTimestamps,
   getRepoRoot,
   getWorkingTreeChanges,
+  findRenamedPath,
   type FileTouchTimestamps,
   type GitWalkCache,
 } from "./git.js"
 import type { WikiGraph } from "./graph.js"
-import { createSourceResolver, type SourceResolver } from "./source-refs.js"
+import { createSourceResolver, suggestSourceRef, type SourceResolver } from "./source-refs.js"
 
 /** Refs that move with every release and carry no page-specific signal. */
 export const LOW_SIGNAL_REFS: ReadonlySet<string> = new Set(["agents.md", "readme.md", "license"])
@@ -54,6 +55,10 @@ export interface SourceRefStatus {
   portable: boolean
   /** Logical root that resolved the ref, when any. */
   root?: string
+  /** Nearest existing ref, when a missing ref can be fixed mechanically. */
+  suggestion?: string
+  /** New path when git history shows the missing file was renamed. */
+  renamedTo?: string
 }
 
 /** Staleness verdict for one wiki page. */
@@ -439,11 +444,20 @@ export async function computeStaleness(
         }
 
         if (!resolved.absPath) {
+          const root = resolved.root
+          const suggestions = root ? resolver.suggestRoot(root) : []
+          const match = root
+            ? suggestions.find((item) => item.name.toLowerCase() === root.toLowerCase()) ?? suggestions[0]
+            : undefined
+          const hint = match
+            ? ` Sibling checkout "${match.relative}" exists; configure sourceRoots.${root} = "../${match.relative.split("/").pop()}" in wiki-manager.json.`
+            : ""
           refs.push({
             ref: raw,
             state: "unresolved",
             portable: resolved.portable,
-            ...(resolved.root ? { root: resolved.root } : {}),
+            ...(root ? { root } : {}),
+            ...(hint.trim() ? { suggestion: hint.trim() } : {}),
           })
           unresolvedCount++
           continue
@@ -462,11 +476,49 @@ export async function computeStaleness(
           mtimeMs = undefined
         }
         if (mtimeMs === undefined) {
+          const suggestion = resolved.portable ? suggestSourceRef(raw, resolver) : undefined
+          let renamedTo: string | undefined
+          if (resolved.portable) {
+            // A file starts at its parent directory; a directory is valid as-is.
+            const candidates = [path.dirname(absRef)]
+            for (const candidate of candidates) {
+              const repo = await repoRootFor(candidate)
+              if (!repo) continue
+              let relative = path.relative(repo, absRef).replace(/\\/g, "/")
+              if (relative.startsWith("..") || path.isAbsolute(relative)) {
+                try {
+                  const realRepo = realpathSync.native(repo)
+                  const realParent = realpathSync.native(candidate)
+                  const realRef = path.join(realParent, path.basename(absRef))
+                  relative = path.relative(realRepo, realRef).replace(/\\/g, "/")
+                } catch {
+                  // Fall through to the relative check below.
+                }
+              }
+              if (relative.startsWith("..") || path.isAbsolute(relative)) continue
+              const renamed = await findRenamedPath(repo, relative)
+              if (renamed) {
+                const newAbs = path.join(repo, renamed)
+                if (!existsSync(newAbs)) continue
+                const suffix = resolved.kind === "logical" && resolved.root
+                  ? `${resolved.root}:${renamed}`
+                  : resolved.kind === "relative"
+                    ? renamed
+                    : undefined
+                if (suffix) {
+                  renamedTo = suffix
+                  break
+                }
+              }
+            }
+          }
           refs.push({
             ref: raw,
             state: "missing",
             portable: resolved.portable,
             ...(resolved.root ? { root: resolved.root } : {}),
+            ...(suggestion ? { suggestion } : {}),
+            ...(renamedTo ? { renamedTo } : {}),
           })
           missingCount++
           continue
@@ -722,7 +774,13 @@ export function formatPageStaleness(page: PageStaleness): string[] {
             : when
               ? ` (${ref.datedBy === "mtime" ? "mtime" : "commit"} ${when})`
               : ""
-    lines.push(`    ${ref.state}: ${ref.ref}${suffix}`)
+    const hint =
+      ref.renamedTo
+        ? ` (renamed to ${ref.renamedTo})`
+        : ref.suggestion
+          ? ` (${ref.suggestion})`
+          : ""
+    lines.push(`    ${ref.state}: ${ref.ref}${suffix}${hint}`)
   }
 
   const low = page.refs.filter((ref) => ref.state === "low-signal")

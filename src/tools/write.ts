@@ -57,6 +57,7 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
       `Create or update a page in \`${config.displayDir}\` and keep index.md and log.md consistent in one call. ` +
       "Use after a durable finding: decisions, gotchas, architecture, or a changed workflow. " +
       "Provide portable sourceRefs; the tool validates links and rejects encoding damage unless explicitly allowed. " +
+      "Use `mode: append` with `appendTo` to add text to a named section; duplicate append blocks leave the page unchanged. " +
       "Use dryRun to preview and expectedRev to avoid overwriting a concurrent edit.",
     input: {
       type: "object",
@@ -94,6 +95,8 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
         dryRun: { type: "boolean", description: "Validate and report without writing." },
         allowDangling: { type: "boolean", description: "Allow links to pages that do not exist yet." },
         allowEncodingDamage: { type: "boolean", description: "Allow U+FFFD in the body (not recommended)." },
+        appendTo: { type: "string", description: "Append mode: existing ##/### heading to insert the block at the end of." },
+        strictSourceRefs: { type: "boolean", description: "Error instead of warning when a sourceRef is missing or its root is unresolved." },
       },
       required: ["page"],
       additionalProperties: false,
@@ -128,6 +131,9 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
           dryRun: booleanValue(args.dryRun) === true,
           allowDangling: booleanValue(args.allowDangling) === true,
           allowEncodingDamage: booleanValue(args.allowEncodingDamage) === true,
+          appendTo: stringValue(args.appendTo),
+          strictSourceRefs:
+            booleanValue(args.strictSourceRefs) ?? config.strictSourceRefs === true,
           knownPages,
           resolver: sourceResolver(config),
         })
@@ -157,6 +163,9 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
           `- log: ${result.log}`,
           result.dryRun ? "- no files changed" : undefined,
           warningsLine(result.warnings),
+          result.suggestedLinks.length > 0
+            ? `Related pages (link if useful): ${result.suggestedLinks.map((link) => `\`${link.page}\``).join(", ")}`
+            : undefined,
           `- graph: ${health.pages} pages (${health.contentPages} content), ${health.orphans} orphan(s), ${health.dangling} dangling link(s), ${health.uncataloged} uncataloged`,
         ].filter((line): line is string => Boolean(line)).join("\n")
 
@@ -171,6 +180,10 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
             log: result.log,
             dryRun: result.dryRun,
             warnings: result.warnings.length,
+            ...(Object.keys(result.warningKinds).length > 0
+              ? { warningKinds: result.warningKinds }
+              : {}),
+            suggestions: result.suggestedLinks.length,
             ...health,
           },
         }

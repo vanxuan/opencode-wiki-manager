@@ -64,6 +64,8 @@ export interface WikiLintReport {
   portability: { id: string; refs: string[] }[]
   /** Pages containing U+FFFD replacement characters, with counts. */
   encodingIssues: { id: string; count: number }[]
+  /** Content pages with exactly the same non-empty sourceRefs set. */
+  nearDuplicates: string[][]
   staleness: StalenessResult
   /** Present when `page` or `dir` narrowed the ref checks. */
   focus?: WikiLintFocus
@@ -107,6 +109,7 @@ export async function lintWiki(
       emptyRefs: [],
       portability: [],
       encodingIssues: [],
+      nearDuplicates: [],
       staleness: emptyStalenessResult(),
       ...(focusRequested
         ? {
@@ -149,6 +152,21 @@ export async function lintWiki(
     .filter((page) => page.parsed.replacementChars > 0)
     .map((page) => ({ id: page.id, count: page.parsed.replacementChars }))
     .sort((left, right) => left.id.localeCompare(right.id))
+  // Two content pages tracking the exact same non-empty sourceRefs likely
+  // describe the same feature/change; flag them for curator consolidation.
+  const refGroups = new Map<string, string[]>()
+  for (const page of focusedContent) {
+    const refs = page.parsed.frontmatter.sourceRefs.map((ref) => ref.toLowerCase()).sort()
+    if (refs.length === 0) continue
+    const key = refs.join("\n")
+    const group = refGroups.get(key) ?? []
+    group.push(page.id)
+    refGroups.set(key, group)
+  }
+  const nearDuplicates = [...refGroups.values()]
+    .filter((group) => group.length > 1)
+    .map((group) => [...group].sort())
+    .sort((left, right) => (left[0] ?? "").localeCompare(right[0] ?? ""))
   const findingCount =
     graph.orphans.length +
     graph.dangling.length +
@@ -161,7 +179,8 @@ export async function lintWiki(
     counts["unresolved-refs"] +
     counts["unverified-refs"] +
     emptyRefs.length +
-    encodingIssues.length
+    encodingIssues.length +
+    nearDuplicates.length
 
   return {
     wikiDir,
@@ -179,6 +198,7 @@ export async function lintWiki(
     emptyRefs,
     portability,
     encodingIssues,
+    nearDuplicates,
     staleness,
     ...(focusRequested
       ? {
@@ -219,7 +239,9 @@ export function formatLintReport(report: WikiLintReport, cap = 25): string {
       : report.focus.dir
         ? `directory \`${report.focus.dir}\``
         : "focused pages"
-    lines.push(`_Focus: ${target} - ${report.focus.matched} content page(s) checked for refs._`)
+    lines.push(
+      `_Focus: ${target} - ${report.focus.matched} content page(s) checked for refs. This is a focused lint, not a full-wiki result._`,
+    )
   }
   lines.push(
     `Deterministic findings: **${report.findingCount}**` +
@@ -289,6 +311,18 @@ export function formatLintReport(report: WikiLintReport, cap = 25): string {
   }
   if (report.encodingIssues.length > cap) {
     lines.push(`    _(+${report.encodingIssues.length - cap} more pages)_`)
+  }
+
+  if (report.nearDuplicates.length > 0) {
+    lines.push(
+      `- **Near-duplicate pages** (same sourceRefs; consider merging): ${report.nearDuplicates.length}`,
+    )
+    for (const group of report.nearDuplicates.slice(0, cap)) {
+      lines.push(`    ${group.map((id) => `\`${id}\``).join(" | ")}`)
+    }
+    if (report.nearDuplicates.length > cap) {
+      lines.push(`    _(+${report.nearDuplicates.length - cap} more)_`)
+    }
   }
 
   lines.push(`- **Orphans** (no inbound link from a content page): ${report.orphans.length}`)

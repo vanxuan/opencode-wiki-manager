@@ -9,6 +9,7 @@ import { createHash, randomUUID } from "node:crypto"
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -16,15 +17,8 @@ import {
   writeFileSync,
 } from "node:fs"
 import * as path from "node:path"
-import {
-  normalizePageId,
-  pageSummary,
-  type ParsedFrontmatter,
-  parseWikiLinks,
-  parseWikiPage,
-  wikiBody,
-} from "./page-parse.js"
-import { parseSourceRef, type SourceResolver } from "./source-refs.js"
+import { normalizePageId, pageSummary, type ParsedFrontmatter, parseWikiLinks, parseWikiPage, wikiBody } from "./page-parse.js"
+import { parseSourceRef, suggestSourceRef, type SourceResolver } from "./source-refs.js"
 
 export type WikiWriteErrorCode =
   | "invalid-page"
@@ -35,6 +29,7 @@ export type WikiWriteErrorCode =
   | "encoding"
   | "dangling-link"
   | "unsafe-ref"
+  | "missing-ref"
   | "unsafe-path"
 
 export class WikiWriteError extends Error {
@@ -67,10 +62,20 @@ export interface WikiWriteInput {
   dryRun?: boolean
   allowDangling?: boolean
   allowEncodingDamage?: boolean
+  /** Append body into an existing `##`/`###` section instead of at page end. */
+  appendTo?: string
+  /** Error instead of warning when a sourceRef is missing or unresolved. */
+  strictSourceRefs?: boolean
   /** Page ids known before this write; defaults to no link validation. */
   knownPages?: Set<string>
   resolver?: SourceResolver
   today?: string
+}
+
+export interface WikiSuggestedLink {
+  page: string
+  title: string
+  why: string[]
 }
 
 export interface WikiWriteResult {
@@ -83,6 +88,10 @@ export interface WikiWriteResult {
   index: "inserted" | "updated" | "unchanged"
   log: "appended" | "skipped"
   warnings: string[]
+  /** Bounded warning counts by category for tool logs. */
+  warningKinds: Record<string, number>
+  /** Existing pages likely related by shared refs/tags, for curator linking. */
+  suggestedLinks: WikiSuggestedLink[]
   dryRun: boolean
 }
 
@@ -291,56 +300,56 @@ export function appendLogContent(
   return `${base}\n${block}\n`
 }
 
-/**
- * Suggest a nearby ref when a sourceRef is missing: promote a leading segment
- * to a logical root (`magento/app/...` -> `magento:app/...`) or drop a
- * redundant leading directory inside the same root (`workspace:web/src/...` ->
- * `workspace:src/...`). Only propose a candidate whose file exists.
- */
-function suggestSourceRef(raw: string, resolver: SourceResolver): string | undefined {
-  const parsed = parseSourceRef(raw)
-  const lineSuffix = /:\d+(?:-\d+)?$/.exec(raw)?.[0] ?? ""
-  const segments = parsed.rel.split("/").filter(Boolean)
-  if (segments.length < 2) return undefined
-  const [first, ...rest] = segments
-  const suffix = `${rest.join("/")}${lineSuffix}`
-  const candidates: string[] = []
-  if (parsed.kind === "relative") {
-    candidates.push(`${first}:${suffix}`, `workspace:${suffix}`)
-  } else if (parsed.kind === "logical" && parsed.root) {
-    candidates.push(`${parsed.root}:${suffix}`, `${first}:${suffix}`)
-  }
-  for (const candidate of candidates) {
-    if (candidate === raw) continue
-    const resolved = resolver.resolve(candidate)
-    if (resolved.portable && resolved.absPath && existsSync(resolved.absPath)) return candidate
-  }
-  return undefined
+/** Warning category for each sourceRef warning, kept in result.warningKinds. */
+export type SourceRefWarningKind = "missingRefs" | "unresolvedRoots"
+
+function rootHint(resolver: SourceResolver, root: string): string {
+  const alternatives = resolver.suggestRoot(root)
+  const match =
+    alternatives.find((item) => item.name.toLowerCase() === root.toLowerCase()) ?? alternatives[0]
+  if (!match) return ""
+  return ` Sibling checkout "${match.relative}" exists; configure sourceRoots.${root} = "../${match.relative.split("/").pop()}" in wiki-manager.json.`
 }
 
-function validateSourceRefs(
+/** Validate refs, collecting warnings and category counts; strict mode throws. */
+export function validateSourceRefs(
   refs: string[],
   resolver: SourceResolver | undefined,
   warnings: string[],
+  options: { strict?: boolean; kinds?: Record<string, number>; checkRenames?: boolean } = {},
 ): void {
+  const count = (kind: SourceRefWarningKind) => {
+    if (options.kinds) options.kinds[kind] = (options.kinds[kind] ?? 0) + 1
+  }
   for (const raw of refs) {
     const parsed = parseSourceRef(raw)
     if (parsed.kind === "absolute") {
       throw new WikiWriteError("unsafe-ref", `sourceRef "${raw}" is absolute; use a portable root:path ref.`)
     }
-    if (resolver) {
-      const resolved = resolver.resolve(raw)
-      if (!resolved.portable) {
-        throw new WikiWriteError("unsafe-ref", `sourceRef "${raw}" escapes its root.`)
+    if (!resolver) continue
+    const resolved = resolver.resolve(raw)
+    if (!resolved.portable) {
+      throw new WikiWriteError("unsafe-ref", `sourceRef "${raw}" escapes its root.`)
+    }
+    if (resolved.kind === "logical" && !resolved.absPath) {
+      const root = resolved.root ?? ""
+      const message = `sourceRef "${raw}" uses a root that is not available on this machine.${rootHint(resolver, root)}`
+      if (options.strict) {
+        throw new WikiWriteError("missing-ref", `Strict sourceRefs: ${message}`)
       }
-      if (resolved.kind === "logical" && !resolved.absPath) {
-        warnings.push(`sourceRef "${raw}" uses a root that is not available on this machine.`)
-      } else if (resolved.absPath && !existsSync(resolved.absPath)) {
-        const suggestion = suggestSourceRef(raw, resolver)
-        warnings.push(
-          `sourceRef "${raw}" does not exist yet.${suggestion ? ` Did you mean "${suggestion}"?` : ""}`,
-        )
+      warnings.push(message)
+      count("unresolvedRoots")
+      continue
+    }
+    if (resolved.absPath && !existsSync(resolved.absPath)) {
+      const suggestion = suggestSourceRef(raw, resolver)
+      const message =
+        `sourceRef "${raw}" does not exist yet.${suggestion ? ` Did you mean "${suggestion}"?` : ""}`
+      if (options.strict) {
+        throw new WikiWriteError("missing-ref", `Strict sourceRefs: ${message}`)
       }
+      warnings.push(message)
+      count("missingRefs")
     }
   }
 }
@@ -443,6 +452,180 @@ export function writeWikiChanges(wikiDir: string, changes: WikiFileChange[]): st
 }
 
 /** Validate and write one wiki page plus its catalog and timeline entries. */
+/** Heading lines with fence tracking; excludes fenced code blocks. */
+function sectionsOf(body: string): { level: number; title: string; line: number }[] {
+  const lines = body.replace(/\r\n?/g, "\n").split("\n")
+  const sections: { level: number; title: string; line: number }[] = []
+  let fence: string | undefined
+  for (let line = 0; line < lines.length; line++) {
+    const raw = lines[line] ?? ""
+    const fenceMatch = /^\s*(```|~~~)/.exec(raw)
+    if (fenceMatch) {
+      const marker = fenceMatch[1] ?? "```"
+      if (!fence) fence = marker
+      else if (raw.trim().startsWith(fence)) fence = undefined
+      continue
+    }
+    if (fence) continue
+    const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(raw)
+    if (!heading) continue
+    sections.push({ level: (heading[1] ?? "#").length, title: (heading[2] ?? "").trim(), line })
+  }
+  return sections
+}
+
+function normalizeHeading(value: string): string {
+  return value.trim().replace(/^#+\s*/, "").replace(/\s+/g, " ").toLowerCase()
+}
+
+/**
+ * Insert `addition` at the end of the named existing section, before the next
+ * heading of the same or higher level. Throws when the section is missing or
+ * ambiguous so an append never silently lands under the wrong heading.
+ */
+export function appendToSection(body: string, title: string, addition: string, pageId = "page"): string {
+  const wanted = normalizeHeading(title)
+  const sections = sectionsOf(body).filter((section) => normalizeHeading(section.title) === wanted)
+  if (sections.length === 0) {
+    throw new WikiWriteError("invalid-input", `Section "${title}" does not exist in "${pageId}".`)
+  }
+  if (sections.length > 1) {
+    throw new WikiWriteError("invalid-input", `Section "${title}" appears ${sections.length} times in "${pageId}"; use a unique heading.`)
+  }
+  const target = sections[0]!
+  const lines = body.replace(/\r\n?/g, "\n").split("\n")
+  let end = lines.length
+  let fence: string | undefined
+  for (let line = target.line + 1; line < lines.length; line++) {
+    const raw = lines[line] ?? ""
+    const fenceMatch = /^\s*(```|~~~)/.exec(raw)
+    if (fenceMatch) {
+      if (!fence) fence = fenceMatch[1]
+      else if (fenceMatch[1] && raw.trim().startsWith(fence)) fence = undefined
+      continue
+    }
+    if (fence) continue
+    const heading = /^(#{1,6})\s+/.exec(raw)
+    if (heading && heading[1]!.length <= target.level) {
+      end = line
+      break
+    }
+  }
+  let insertAt = end
+  while (insertAt > target.line + 1 && (lines[insertAt - 1] ?? "").trim() === "") insertAt--
+  const additionLines = addition.replace(/\r\n?/g, "\n").trim().split("\n")
+  const before = lines.slice(0, insertAt)
+  const after = lines.slice(end)
+  const merged = [...before, "", ...additionLines, ...(after.length > 0 ? ["", ...after] : [""])]
+  return merged.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n"
+}
+
+/** Normalize a body block for duplicate-append detection. */
+function normalizeBlock(text: string): string {
+  return text.replace(/\r\n?/g, "\n").replace(/[ \t]+$/gm, "").trim()
+}
+
+/** True when the block occurs as whole lines already in the page body. */
+function containsBlock(body: string, block: string): boolean {
+  const lines = body.split(/\r?\n/).map((line) => line.trim())
+  const want = block.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0)
+  if (want.length === 0) return false
+  for (let start = 0; start + want.length <= lines.length; start++) {
+    let matched = true
+    for (let index = 0; index < want.length; index++) {
+      if (lines[start + index] !== want[index]) {
+        matched = false
+        break
+      }
+    }
+    if (matched) return true
+  }
+  return false
+}
+
+/** Existing pages related to this page by shared refs, tags, or title terms. */
+function findSuggestedLinks(
+  wikiDir: string,
+  selfId: string,
+  title: string,
+  tags: readonly string[],
+  sourceRefs: readonly string[],
+  limit = 5,
+): WikiSuggestedLink[] {
+  const root = path.resolve(wikiDir)
+  const pages: { id: string; title: string; tags: string[]; refs: string[] }[] = []
+  const visit = (dir: string) => {
+    let entries: { name: string; isDirectory(): boolean; isFile(): boolean }[]
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }) as unknown as {
+        name: string
+        isDirectory(): boolean
+        isFile(): boolean
+      }[]
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const name = entry.name
+      if (name.startsWith(".") || name === "node_modules") continue
+      const full = path.join(dir, name)
+      if (entry.isDirectory()) {
+        visit(full)
+        continue
+      }
+      if (!name.endsWith(".md") || pages.length >= 500) continue
+      const relative = path.relative(root, full).replace(/\\/g, "/")
+      if (relative === "index.md" || relative === "log.md" || !relative.includes("/")) continue
+      const raw = readFileSync(full, "utf-8")
+      if (!raw.startsWith("---")) continue
+      const parsed = parseWikiPage(raw)
+      const fm = parsed.frontmatter
+      if (!fm.title) continue
+      pages.push({
+        id: relative.replace(/\.md$/, ""),
+        title: fm.title,
+        tags: fm.tags,
+        refs: fm.sourceRefs,
+      })
+    }
+  }
+  visit(root)
+  const selfTags = new Set(tags.map((tag) => tag.toLowerCase()))
+  const selfRefs = new Set(sourceRefs.map((ref) => ref.toLowerCase()))
+  const titleTerms = new Set(
+    title.toLowerCase().split(/[^a-z0-9]+/).filter((term) => term.length >= 4),
+  )
+  const scored: { page: WikiSuggestedLink; score: number }[] = []
+  for (const page of pages) {
+    if (page.id === selfId) continue
+    const why: string[] = []
+    let score = 0
+    const sharedRefs = page.refs.filter((ref) => selfRefs.has(ref.toLowerCase()))
+    if (sharedRefs.length > 0) {
+      score += sharedRefs.length * 5
+      why.push(`shares sourceRef ${sharedRefs[0]}`)
+    }
+    const sharedTags = page.tags.filter((tag) => selfTags.has(tag.toLowerCase()))
+    if (sharedTags.length > 0) {
+      score += sharedTags.length * 3
+      why.push(`shares tag ${sharedTags.slice(0, 2).join(", ")}`)
+    }
+    const pageTerms = new Set(
+      `${page.title} ${page.id}`.toLowerCase().split(/[^a-z0-9]+/).filter((term) => term.length >= 4),
+    )
+    const overlap = [...titleTerms].filter((term) => pageTerms.has(term))
+    if (overlap.length > 0) {
+      score += overlap.length * 2
+      why.push(`title matches ${overlap.slice(0, 2).join(", ")}`)
+    }
+    if (score > 0) scored.push({ page: { page: page.id, title: page.title, why }, score })
+  }
+  return scored
+    .sort((left, right) => right.score - left.score || left.page.page.localeCompare(right.page.page))
+    .slice(0, limit)
+    .map((entry) => entry.page)
+}
+
 export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
   const id = validatePageId(input.page)
   const mode = input.mode ?? "upsert"
@@ -469,12 +652,29 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
 
   const tags = input.tags ?? existingFrontmatter?.tags ?? []
   const sourceRefs = input.sourceRefs ?? existingFrontmatter?.sourceRefs ?? []
-  validateSourceRefs(sourceRefs, input.resolver, warnings)
+  const warningKinds: Record<string, number> = {}
+  validateSourceRefs(sourceRefs, input.resolver, warnings, {
+    strict: input.strictSourceRefs === true,
+    kinds: warningKinds,
+  })
 
   let body: string
+  let duplicateAppend = false
   if (mode === "append") {
     if (typeof input.body !== "string") throw new WikiWriteError("invalid-input", "body is required for append mode.")
-    body = `${wikiBody(existing!.content).trimEnd()}\n\n${input.body.trim()}\n`
+    const existingBody = wikiBody(existing!.content)
+    const normalizedAddition = normalizeBlock(input.body)
+    if (normalizedAddition.length === 0) {
+      throw new WikiWriteError("invalid-input", "body is required for append mode.")
+    }
+    if (containsBlock(existingBody, normalizedAddition)) {
+      duplicateAppend = true
+      body = existingBody
+    } else if (input.appendTo) {
+      body = appendToSection(existingBody, input.appendTo, input.body, id)
+    } else {
+      body = `${existingBody.trimEnd()}\n\n${input.body.trim()}\n`
+    }
   } else {
     const supplied = input.body ?? (existing ? wikiBody(existing.content) : undefined)
     if (typeof supplied !== "string" || supplied.trim().length === 0) {
@@ -501,7 +701,13 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
       ? today
       : existingFrontmatter?.lastReviewedRaw ?? today
 
-  const rendered = renderWikiPage({ title, tags, sourceRefs, lastReviewed: reviewed, body })
+  if (mode === "append" && duplicateAppend) {
+    warnings.push(`Append block already exists in "${id}"; page left unchanged.`)
+    warningKinds.duplicateAppend = (warningKinds.duplicateAppend ?? 0) + 1
+  }
+  const rendered = mode === "append" && duplicateAppend
+    ? existing!.content
+    : renderWikiPage({ title, tags, sourceRefs, lastReviewed: reviewed, body })
   const rev = pageRevision(rendered)
   const summary = cleanSummary(
     input.summary
@@ -511,7 +717,7 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
   if (summary.length === 0) throw new WikiWriteError("invalid-input", "A page summary is required.")
 
   const action: WikiWriteResult["action"] = mode === "append"
-    ? "appended"
+    ? duplicateAppend ? "unchanged" : "appended"
     : existing
       ? existing.content === rendered ? "unchanged" : "updated"
       : "created"
@@ -540,6 +746,8 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
       )
     : undefined
 
+  const suggestedLinks = findSuggestedLinks(input.wikiDir, id, title, tags, sourceRefs)
+
   const result: WikiWriteResult = {
     action,
     page: id,
@@ -548,12 +756,17 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     previousRev: existing?.rev,
     bytes: Buffer.byteLength(rendered, "utf-8"),
     index: index.action,
-    log: logEnabled ? "appended" : "skipped",
+    log: mode === "append" && duplicateAppend ? "skipped" : logEnabled ? "appended" : "skipped",
     warnings,
+    warningKinds,
+    suggestedLinks,
     dryRun: input.dryRun === true,
   }
 
   if (input.dryRun) return result
+
+  // A duplicate append leaves every file as-is, including index.md and log.md.
+  if (mode === "append" && duplicateAppend) return result
 
   const changes: WikiFileChange[] = [{ path: pagePath(input.wikiDir, id), content: rendered }]
   if (index.action !== "unchanged" || !existsSync(indexPath)) {

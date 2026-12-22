@@ -49,6 +49,8 @@ export interface Options {
   readonly logFile?: string
   /** Rotate `logFile` to `<file>.1` after this many bytes. Off when omitted. */
   readonly logMaxBytes?: number
+  /** Reject `wiki_ingest` when a sourceRef is missing or its root is unresolved. */
+  readonly strictSourceRefs?: boolean
   /** Include finding page ids (not page text) in tool log lines. */
   readonly logFindingIds: boolean
 }

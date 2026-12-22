@@ -39,6 +39,8 @@ export interface WikiBriefResult {
   freshMs?: number
   freshGitMs?: number
   freshCached?: number
+  /** Hits added by missingPath term fallback (not matched on sourceRefs). */
+  fallbackHits: number
 }
 
 const GOTCHA = /gotcha|decision|constraint|pitfall|tradeoff|lesson|limitation/i
@@ -69,6 +71,90 @@ function relatedPages(graph: WikiGraph, top: WikiSearchHit[], limit: number): st
   return related
 }
 
+const PATH_STOPWORDS = new Set([
+  "src", "app", "lib", "components", "component", "pages", "page", "index", "route", "routes",
+  "api", "internal", "pkg", "cmd", "dist", "build", "test", "tests", "public", "assets", "types",
+  "utils", "util", "hooks", "styles", "shared", "core", "common", "server", "client",
+])
+
+function pathQueryTerms(rawPath: string): string[] {
+  const segments = rawPath.replace(/\\/g, "/").split("/")
+  const terms: string[] = []
+  for (const segment of segments) {
+    const withoutExt = segment.replace(/\.[A-Za-z0-9]+$/, "")
+    for (const word of withoutExt.split(/[^A-Za-z0-9]+/)) {
+      const lower = word.toLowerCase()
+      if (lower.length < 3 || PATH_STOPWORDS.has(lower) || /^\d+$/.test(lower)) continue
+      if (!terms.includes(lower)) terms.push(lower)
+    }
+  }
+  return terms
+}
+
+/**
+ * When a requested source path is not referenced by any page, fall back to
+ * search on the path's own words so the brief still points at plausible pages
+ * whose sourceRefs may be absent or phrased differently.
+ */
+function fallbackHitsForPaths(
+  graph: WikiGraph,
+  missingPaths: readonly string[],
+  existingHits: readonly WikiSearchHit[],
+  workspace: string,
+  resolver: SourceResolver | undefined,
+  limit: number,
+): WikiSearchHit[] {
+  const seen = new Set(existingHits.map((hit) => hit.page))
+  const fallback: WikiSearchHit[] = []
+  for (const rawPath of missingPaths) {
+    const terms = pathQueryTerms(rawPath)
+    if (terms.length === 0) continue
+    const search = searchWiki(
+      graph,
+      { query: terms.slice(0, 8).join(" "), limit: Math.max(2, Math.min(4, limit)) },
+      { resolver, workspace },
+    )
+    for (const hit of search.hits) {
+      if (seen.has(hit.page)) continue
+      seen.add(hit.page)
+      fallback.push({
+        ...hit,
+        why: [`missing path fallback: ${rawPath}`, ...hit.why].slice(0, 4),
+      })
+      if (fallback.length >= limit) return fallback
+    }
+  }
+  return fallback
+}
+
+function sharedRefPages(graph: WikiGraph, hits: readonly WikiSearchHit[], limit: number): { page: string; ref: string }[] {
+  const seen = new Set(hits.map((hit) => hit.page))
+  const refOwners = new Map<string, Set<string>>()
+  for (const page of graph.pages.values()) {
+    if (!page.isContent) continue
+    for (const ref of page.parsed.frontmatter.sourceRefs) {
+      const key = ref.toLowerCase()
+      const owners = refOwners.get(key) ?? new Set<string>()
+      owners.add(page.id)
+      refOwners.set(key, owners)
+    }
+  }
+  const result: { page: string; ref: string }[] = []
+  for (const hit of hits) {
+    for (const ref of hit.sourceRefs) {
+      const owners = refOwners.get(ref.toLowerCase())
+      if (!owners || owners.size < 2) continue
+      for (const owner of [...owners].sort()) {
+        if (seen.has(owner)) continue
+        seen.add(owner)
+        result.push({ page: owner, ref })
+        if (result.length >= limit) return result
+      }
+    }
+  }
+  return result
+}
+
 function bestExtraSection(graph: WikiGraph, hit: WikiSearchHit): { heading: string; text: string } | undefined {
   const node = graph.pages.get(hit.page)
   if (!node) return undefined
@@ -91,8 +177,7 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
     { query, paths, tags, limit: Math.max(limit * 2, 8) },
     { resolver: input.resolver, workspace: input.workspace },
   )
-  const hits = search.hits.slice(0, limit)
-  const topIds = new Set(hits.map((hit) => hit.page))
+  const initialHits = search.hits.slice(0, limit)
   const missingPaths = paths.filter((candidate) => {
     const one = searchWiki(
       input.graph,
@@ -101,6 +186,18 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
     )
     return one.hits.length === 0
   })
+  const fallbackHits = missingPaths.length > 0
+    ? fallbackHitsForPaths(
+        input.graph,
+        missingPaths,
+        initialHits,
+        input.workspace,
+        input.resolver,
+        Math.max(1, limit - initialHits.length),
+      )
+    : []
+  const hits = [...initialHits, ...fallbackHits]
+  const topIds = new Set(hits.map((hit) => hit.page))
 
   const blocks: string[] = []
   const stats = [
@@ -138,11 +235,22 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
   }
 
   const related = relatedPages(input.graph, hits, 6)
+  const sharedRefs = sharedRefPages(input.graph, hits, 4)
   if (related.length > 0) blocks.push(`Related: ${related.map((id) => `[[${id}]]`).join(", ")}`)
+  if (sharedRefs.length > 0) {
+    blocks.push(
+      `Related by shared sourceRef: ${sharedRefs
+        .map((item) => `[[${item.page}]] (${item.ref})`)
+        .join(", ")}`,
+    )
+  }
 
   if (missingPaths.length > 0) {
+    const fallbackNote = fallbackHits.length > 0
+      ? ` Closest pages by path terms: ${fallbackHits.map((hit) => `[[${hit.page}]]`).join(", ")}.`
+      : ""
     blocks.push(
-      `Coverage gap: no page references ${missingPaths.map((value) => `\`${value}\``).join(", ")}; consider \`wiki_ingest\`.`,
+      `Coverage gap: no page references ${missingPaths.map((value) => `\`${value}\``).join(", ")}; consider \`wiki_ingest\`.${fallbackNote}`,
     )
   }
 
@@ -195,6 +303,7 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
     missingPaths,
     tokens: tokens(text),
     freshness,
+    fallbackHits: fallbackHits.length,
     ...(freshMs !== undefined ? { freshMs } : {}),
     ...(freshGitMs !== undefined ? { freshGitMs } : {}),
     ...(freshCached !== undefined ? { freshCached } : {}),

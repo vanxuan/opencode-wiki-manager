@@ -28,6 +28,8 @@ export interface WikiToolsConfig {
   contextBudgetTokens?: number
   /** Explicit logical root map for portable `sourceRefs`. */
   sourceRoots?: Record<string, string>
+  /** Error on missing/unresolved sourceRefs instead of warning. */
+  strictSourceRefs?: boolean
   /** Include finding page ids (not page text) in tool log lines. */
   logFindingIds?: boolean
   /** Durable history-walk cache shared by lint and freshness probes. */

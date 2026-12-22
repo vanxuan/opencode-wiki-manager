@@ -81,9 +81,22 @@ const MAX_BODY_CHARS = 50_000
 const K1 = 1.2
 const B = 0.75
 
+/**
+ * Fold Latin diacritics (including Vietnamese) so accented words stay whole
+ * instead of splitting into short fragments (`trạng` -> `tr` + `ng`).
+ * `đ`/`Đ` does not decompose under NFD.
+ */
+function foldDiacritics(text: string): string {
+  return text
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+}
+
 /** Lowercase word tokens, splitting camelCase and dropping stopwords. */
 export function tokenizeWikiText(text: string): string[] {
-  return text
+  return foldDiacritics(text.normalize("NFKC"))
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .toLowerCase()
     .split(/[^a-z0-9]+/)

@@ -15,7 +15,7 @@
  * longer exists, its tail is retried under a known root so a wiki written on
  * another machine keeps working before it is migrated.
  */
-import { existsSync, statSync } from "node:fs"
+import { existsSync, readdirSync, statSync } from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 
@@ -61,11 +61,31 @@ export interface SourceResolverOptions {
   roots?: Record<string, string>
 }
 
+/** One logical root known to a resolver, for diagnostics and suggestions. */
+export interface SourceRootInfo {
+  name: string
+  /** Absolute directory, when the root maps to one on this machine. */
+  dir?: string
+  source: "workspace" | "canonical" | "configured" | "discovered"
+}
+
+/** A nearby root that could satisfy an unresolved logical root. */
+export interface SuggestedRoot {
+  name: string
+  dir: string
+  /** Directory relative to the canonical checkout, using `/` separators. */
+  relative: string
+}
+
 /** Resolve written refs without touching the wiki files. */
 export interface SourceResolver {
   resolve(ref: string): ResolvedSourceRef
   /** Root names known without scanning sibling directories. */
   knownRoots(): string[]
+  /** All usable roots, including discovered sibling checkouts. */
+  listRoots(): SourceRootInfo[]
+  /** Existing sibling roots whose name looks like a missing logical root. */
+  suggestRoot(name?: string): SuggestedRoot[]
 }
 
 /**
@@ -250,11 +270,102 @@ export function createSourceResolver(options: SourceResolverOptions): SourceReso
     }
   }
 
+  function rootSource(name: string): "workspace" | "canonical" | "configured" | "discovered" {
+    if (name === "workspace") return "workspace"
+    if (name === "canonical") return "canonical"
+    if (explicit.has(name)) return "configured"
+    return "discovered"
+  }
+
+  function discoveredRoots(): { name: string; dir: string }[] {
+    const found: { name: string; dir: string }[] = []
+    let entries: string[]
+    try {
+      entries = readdirSync(parent)
+    } catch {
+      return found
+    }
+    for (const entry of entries.sort((a, b) => a.localeCompare(b))) {
+      if (!ROOT_NAME.test(entry)) continue
+      const dir = path.join(parent, entry)
+      if (!isDirectory(dir)) continue
+      if (path.resolve(dir) === workspace || path.resolve(dir) === canonical) continue
+      const name = entry.startsWith("opencode-") ? entry.slice("opencode-".length) : entry
+      if (!ROOT_NAME.test(name)) continue
+      if (found.some((item) => item.name === name)) continue
+      found.push({ name, dir })
+    }
+    return found
+  }
+
+  function listRoots(): SourceRootInfo[] {
+    const roots: SourceRootInfo[] = []
+    const seen = new Set<string>()
+    const add = (name: string, dir?: string) => {
+      if (seen.has(name)) return
+      seen.add(name)
+      roots.push({ name, ...(dir ? { dir } : {}), source: rootSource(name) })
+    }
+    for (const name of explicit.keys()) add(name, rootDir(name) ?? undefined)
+    add("workspace", workspace)
+    add("canonical", canonical)
+    for (const entry of discoveredRoots()) {
+      if (seen.has(entry.name)) continue
+      add(entry.name, rootDir(entry.name) ?? entry.dir)
+    }
+    return roots.sort((left, right) => left.name.localeCompare(right.name))
+  }
+
+  function suggestRoot(name?: string): SuggestedRoot[] {
+    const needle = name?.toLowerCase() ?? ""
+    const suggestions: SuggestedRoot[] = []
+    for (const entry of discoveredRoots()) {
+      if (entry.name === "workspace" || entry.name === "canonical") continue
+      if (needle && !entry.name.toLowerCase().includes(needle)) continue
+      const relative = path.relative(canonical, entry.dir).replace(/\\/g, "/")
+      suggestions.push({ name: entry.name, dir: entry.dir, relative })
+    }
+    return suggestions.sort((left, right) => {
+      const leftStarts = needle && left.name.toLowerCase().startsWith(needle) ? 0 : 1
+      const rightStarts = needle && right.name.toLowerCase().startsWith(needle) ? 0 : 1
+      return leftStarts - rightStarts || left.name.localeCompare(right.name)
+    })
+  }
+
   return {
     resolve,
     knownRoots() {
       const names = new Set<string>(["workspace", "canonical", ...explicit.keys()])
       return [...names].sort()
     },
+    listRoots,
+    suggestRoot,
   }
+}
+
+/**
+ * Suggest a nearby ref when a sourceRef is missing: promote a leading segment
+ * to a logical root (`magento/app/...` -> `magento:app/...`) or drop a
+ * redundant leading directory inside the same root (`workspace:web/src/...` ->
+ * `workspace:src/...`). Only propose a candidate whose file exists.
+ */
+export function suggestSourceRef(raw: string, resolver: SourceResolver): string | undefined {
+  const parsed = parseSourceRef(raw)
+  const lineSuffix = /:\d+(?:-\d+)?$/.exec(raw)?.[0] ?? ""
+  const segments = parsed.rel.split("/").filter(Boolean)
+  if (segments.length < 2) return undefined
+  const [first, ...rest] = segments
+  const suffix = `${rest.join("/")}${lineSuffix}`
+  const candidates: string[] = []
+  if (parsed.kind === "relative") {
+    candidates.push(`${first}:${suffix}`, `workspace:${suffix}`)
+  } else if (parsed.kind === "logical" && parsed.root) {
+    candidates.push(`${parsed.root}:${suffix}`, `${first}:${suffix}`)
+  }
+  for (const candidate of candidates) {
+    if (candidate === raw) continue
+    const resolved = resolver.resolve(candidate)
+    if (resolved.portable && resolved.absPath && existsSync(resolved.absPath)) return candidate
+  }
+  return undefined
 }

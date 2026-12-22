@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.10 - 2026-12-22
+
+- **Strict and actionable sourceRefs.** `wiki_ingest` now honors `strictSourceRefs: true` (or the `strictSourceRefs` setting) and rejects missing paths or unresolved logical roots with a `missing-ref` error instead of writing broken refs. Missing-root warnings name a matching sibling checkout and its `sourceRoots` setting (`bff:...` sees `../ecom-bff`); every result carries bounded `warningKinds` counts in the tool log. `wiki_lint` reports sourceRef suggestions, git-detected renames (`--diff-filter=R`, bounded recent history), and root hints on unresolved refs; focused lints say they are focused rather than full-wiki.
+- **Section-aware and idempotent appends.** `wiki_ingest` accepts `appendTo` (a unique `##`/`###` heading) and inserts the block at the end of that section, fence-aware; duplicate append blocks are detected line-wise and return `unchanged` without touching page, index, or log. Result `suggestedLinks` ranks existing pages by shared sourceRefs, tags, and title terms, and is printed for the curator.
+- **Better `wiki_context` coverage gaps.** A requested path with no page now falls back to path-term search (dropping generic directories like `src`, `app`, `lib`), includes closest pages in the coverage-gap line, logs `fallbackHits`, and adds up to four existing pages sharing a sourceRef with the top hits under `Related by shared sourceRef`.
+- **Vietnamese/Latin diacritic folding.** Search tokenization folds diacritics (including `đ`/`Đ`) before splitting, so `trạng thái` matches `trang thai` instead of splitting into `tr`/`ng`.
+- **Root diagnostics and lint.** `wiki_status` lists known logical roots and marks unresolved ones; tool metadata carries `unresolvedRoots`. `wiki_lint` reports near-duplicate content pages sharing exactly the same non-empty sourceRefs and includes them in finding counts.
+- Validation: 134 tests on Node 24.23.0 (133 pass, 1 symlink skip), typecheck clean; new `test/wiki-0310.test.ts` covers root discovery/suggestions, strict mode, section append/duplicate append, suggested links, missing-path fallback, diacritic search, git renames, and near-duplicates.
+
 ## 0.3.9 - 2026-12-21
 
 - `wiki_ingest` sourceRef warnings now suggest a nearby existing path when a

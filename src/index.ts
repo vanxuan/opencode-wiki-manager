@@ -173,6 +173,7 @@ export default Plugin.define({
       logger,
       ...(gitCache ? { gitCache } : {}),
       ...(sourceRoots ? { sourceRoots } : {}),
+      ...(options.strictSourceRefs !== undefined ? { strictSourceRefs: options.strictSourceRefs } : {}),
       ...(options.logFindingIds ? { logFindingIds: true } : {}),
     }
     const wikiTools = options.tools ? createWikiTools(config) : []

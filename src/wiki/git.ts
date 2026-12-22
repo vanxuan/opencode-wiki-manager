@@ -29,12 +29,58 @@ export interface FileTouchTimestamps {
   error?: string
 }
 
+/**
+ * Follow a file's rename chain through recent history. Given a repo-relative
+ * path that no longer exists, return the newest path it was renamed to (for
+ * example `R100 src/old.ts src/new.ts`), bounded to a small `git log` walk.
+ */
+export async function findRenamedPath(cwd: string, relativePath: string): Promise<string | undefined> {
+  try {
+    // Path-limited `git log -M -- <old>` emits D/A rather than R because git's
+    // history simplification narrows to that path; a full `-M` log over recent
+    // commits shows `R100 old new`, and is bounded to keep the spawn cheap.
+    const raw = await runGit(
+      [
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "-M",
+        "--diff-filter=R",
+        "--name-status",
+        "--format=",
+        "-n",
+        "100",
+      ],
+      { cwd, timeout: 8000, maxBuffer: 4 * 1024 * 1024 },
+    )
+    const redirects = new Map<string, string>()
+    for (const line of raw.replace(/\r/g, "").split("\n")) {
+      const match = /^R\d+\t(.+)\t(.+)$/.exec(line.trim())
+      if (!match) continue
+      const from = (match[1] ?? "").replace(/^"|"$/g, "")
+      const to = (match[2] ?? "").replace(/^"|"$/g, "")
+      if (from && to) redirects.set(from, to)
+    }
+    let current = relativePath
+    const seen = new Set<string>()
+    while (redirects.has(current) && !seen.has(current)) {
+      seen.add(current)
+      current = redirects.get(current)!
+    }
+    return current !== relativePath ? current : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** Result of comparing the working tree against HEAD. */
 export interface WorkingTreeChanges {
   /** False when git could not answer. */
   ok: boolean
   /** Modified or renamed tracked files (staged and unstaged). */
   changedFiles: string[]
+  /** New paths of detected renames (relative to the repo root). */
+  renamedFiles?: string[]
   /** Untracked files respecting `.gitignore`, relative to the repo root. */
   untrackedFiles: string[]
   durationMs: number
@@ -584,11 +630,20 @@ export async function getWorkingTreeChanges(cwd: string): Promise<WorkingTreeCha
         maxBuffer: 8 * 1024 * 1024,
       }),
     ])
-    const changed = modifiedRaw.trim()
+    const changed = modifiedRaw
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.includes("=>"))
+      .map((line) => {
+        const relative = line.split("=>").pop()!.trim().replace(/^"|"$/g, "")
+        return relative
+      })
+    const allChanged = modifiedRaw.trim()
     const untracked = untrackedRaw.trim()
     return {
       ok: true,
-      changedFiles: changed.length > 0 ? changed.split("\n") : [],
+      changedFiles: allChanged.length > 0 ? allChanged.split("\n") : [],
+      renamedFiles: changed,
       untrackedFiles: untracked.length > 0 ? untracked.split("\n") : [],
       durationMs: Date.now() - startedAt,
     }

@@ -94,6 +94,7 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
           tokens: brief.tokens,
           hits: brief.hits.length,
           missingPaths: brief.missingPaths.length,
+          ...(brief.fallbackHits > 0 ? { fallbackHits: brief.fallbackHits } : {}),
           ...(graphTrace
             ? { graphCached: graphTrace.cached, graphMs: graphTrace.durationMs }
             : {}),

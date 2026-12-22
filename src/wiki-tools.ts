@@ -13,6 +13,7 @@ import {
 } from "./wiki/graph.js"
 import { compareWikiContent } from "./wiki/sync.js"
 import { formatLintReport, lintReportToJson, lintWiki } from "./wiki/lint.js"
+import { createSourceResolver } from "./wiki/source-refs.js"
 import { formatWikiStatus, inspectWiki, type WikiStatusCanonical } from "./wiki/status.js"
 import {
   inputRecord,
@@ -105,11 +106,19 @@ function statusTool(config: WikiToolsConfig): ToolInfo {
           ? compareWikiContent(config.wikiDir, config.canonicalWikiDir, config.maxPages)
           : undefined
 
+      const resolver = createSourceResolver({
+        workspace: config.workspace,
+        canonical: config.canonical ?? config.workspace,
+        roots: config.sourceRoots,
+      })
+      const roots = resolver.listRoots()
+      const unresolvedRoots = roots.filter((root) => !root.dir).map((root) => root.name)
       return {
-        content: formatWikiStatus(report, config.displayDir, comparison, contentComparison),
+        content: formatWikiStatus(report, config.displayDir, comparison, contentComparison, roots),
         metadata: {
           tool: WIKI_STATUS_TOOL,
           exists: report.exists,
+          ...(unresolvedRoots.length > 0 ? { unresolvedRoots } : {}),
           pages: report.pageCount,
           contentPages: report.contentPages,
           truncated: report.truncated,
