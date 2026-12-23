@@ -700,8 +700,45 @@ test("wiki_ingest reports file and content counts and warns about orphans", asyn
   assert.equal(result.metadata?.pages, 3)
   assert.equal(result.metadata?.contentPages, 1)
   assert.equal(result.metadata?.warnings, 1)
+  assert.deepEqual(result.metadata?.warningKinds, { orphan: 1 })
   assert.match(result.content, /3 pages \(1 content\)/)
   assert.match(result.content, /no inbound wiki links/)
+})
+
+test("wiki_ingest warningKinds classifies every warning, including orphan alongside missing refs", async (t) => {
+  const root = fixture({
+    "index.md": page("Index", [], "2026-12-01", []),
+    "log.md": "# Wiki log\n",
+  })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const ingest = createWikiTools({
+    wikiDir: root,
+    workspace: root,
+    displayDir: ".opencode/wiki",
+    maxPages: 20,
+    role: "isolated",
+    writes: "auto",
+  }).find((tool) => tool.name === "wiki_ingest")!
+  const result = (await ingest.execute(
+    {
+      page: "concepts/new",
+      title: "New",
+      summary: "A new page",
+      tags: ["t"],
+      sourceRefs: ["workspace:missing.ts"],
+      body: "Body.",
+    },
+    { sessionID: "ses_1" },
+  )) as { content: string; metadata?: Record<string, unknown> }
+
+  assert.equal(result.metadata?.warnings, 2)
+  assert.deepEqual(result.metadata?.warningKinds, { missingRefs: 1, orphan: 1 })
+  const kinds = result.metadata?.warningKinds as Record<string, number>
+  assert.equal(
+    Object.values(kinds).reduce((sum, count) => sum + count, 0),
+    result.metadata?.warnings,
+  )
 })
 
 test("wiki_lint separates portability from staleness and flags empty refs", async (t) => {

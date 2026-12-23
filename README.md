@@ -245,7 +245,7 @@ The original wiki parser, link graph, staleness checks, and lint report are adap
 
 ## 0.3.10 behavior notes
 
-- `wiki_ingest` accepts `appendTo` for section-aware appends and returns `unchanged` for duplicate append blocks. Results list `suggestedLinks` (shared sourceRefs/tags/title terms). Missing `sourceRefs` warn with nearby-path or sibling-checkout hints; set `strictSourceRefs: true` (per call or in settings) to reject them.
+- `wiki_ingest` accepts `appendTo` for section-aware appends and returns `unchanged` for duplicate append blocks. Results list `suggestedLinks` (shared sourceRefs/tags/title terms). Missing `sourceRefs` warn with nearby-path or sibling-checkout hints; set `strictSourceRefs: true` (per call or in settings) to reject them. Tool metadata `warningKinds` classifies every warning (`missingRefs`, `unresolvedRoots`, `danglingLinks`, `duplicateAppend`, `duplicateIndexEntries`, `orphan`) and its counts sum to `warnings`.
 - `wiki_context` falls back to path-term search for uncovered paths, shows closest pages in the coverage-gap line, and lists pages related by shared sourceRefs.
 - Search folds Latin/Vietnamese diacritics (`tr?ng th?i` matches `trang thai`).
 - `wiki_lint` adds dead-ref suggestions and git-detected renames, root hints, focused-lint scope, and near-duplicate page groups sharing the same sourceRefs. `wiki_status` lists logical `sourceRoots` and unresolved roots.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.11 - 2026-12-23
+
+- **Complete `warningKinds` classification.** The 2026-12-23 Magento container log showed the first 0.3.10 `wiki_ingest` (`concepts/auth-otp-countdown`) logging `warnings: 2` with `warningKinds: {"unresolvedRoots": 1}`: the orphan warning added by the tool wrapper was not classified, and dangling-link and collapsed-duplicate-index warnings were not classified either. `warningKinds` now counts every warning category (`missingRefs`, `unresolvedRoots`, `danglingLinks`, `duplicateAppend`, `duplicateIndexEntries`, `orphan`) and sums to `warnings`.
+- Validation: new unit tests cover orphan ingest warnings, dangling links, duplicate index collapse, and the warning count invariant.
+
 ## 0.3.10 - 2026-12-22
 
 - **Strict and actionable sourceRefs.** `wiki_ingest` now honors `strictSourceRefs: true` (or the `strictSourceRefs` setting) and rejects missing paths or unresolved logical roots with a `missing-ref` error instead of writing broken refs. Missing-root warnings name a matching sibling checkout and its `sourceRoots` setting (`bff:...` sees `../ecom-bff`); every result carries bounded `warningKinds` counts in the tool log. `wiki_lint` reports sourceRef suggestions, git-detected renames (`--diff-filter=R`, bounded recent history), and root hints on unresolved refs; focused lints say they are focused rather than full-wiki.

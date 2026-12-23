@@ -237,6 +237,11 @@ test("allowDangling records a warning instead of failing", () => {
   })
   assert.equal(result.action, "created")
   assert.ok(result.warnings.some((warning) => warning.includes("concepts/missing")))
+  assert.equal(result.warningKinds.danglingLinks, 1)
+  assert.equal(
+    Object.values(result.warningKinds).reduce((sum, count) => sum + count, 0),
+    result.warnings.length,
+  )
 })
 
 test("append mode keeps existing content", () => {
@@ -339,6 +344,7 @@ test("writeWikiPage warns when it collapses a duplicate index entry", () => {
     today: "2026-12-07",
   })
   assert.ok(result.warnings.some((warning) => /Collapsed 1 duplicate index\.md entry/.test(warning)))
+  assert.equal(result.warningKinds.duplicateIndexEntries, 1)
   const index = read(dir, "index.md")
   assert.equal(index.match(/\[\[wiki\/concepts\/existing\]\]/g)?.length, 1)
   assert.doesNotMatch(index, /stale duplicate/i)

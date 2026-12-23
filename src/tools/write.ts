@@ -145,6 +145,7 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
           result.warnings.push(
             `"${result.page}" has no inbound wiki links; link it from a related page or it will be reported as an orphan.`,
           )
+          result.warningKinds.orphan = (result.warningKinds.orphan ?? 0) + 1
         }
         const health = {
           pages: after.pageCount,

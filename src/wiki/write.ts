@@ -300,8 +300,18 @@ export function appendLogContent(
   return `${base}\n${block}\n`
 }
 
-/** Warning category for each sourceRef warning, kept in result.warningKinds. */
-export type SourceRefWarningKind = "missingRefs" | "unresolvedRoots"
+/**
+ * Warning categories kept in result.warningKinds. Every warning added by
+ * writeWikiPage (or the ingest tool's orphan check) increments exactly one
+ * category, so the kind counts sum to result.warnings.length.
+ */
+export type WikiWarningKind =
+  | "missingRefs"
+  | "unresolvedRoots"
+  | "danglingLinks"
+  | "duplicateAppend"
+  | "duplicateIndexEntries"
+  | "orphan"
 
 function rootHint(resolver: SourceResolver, root: string): string {
   const alternatives = resolver.suggestRoot(root)
@@ -318,7 +328,7 @@ export function validateSourceRefs(
   warnings: string[],
   options: { strict?: boolean; kinds?: Record<string, number>; checkRenames?: boolean } = {},
 ): void {
-  const count = (kind: SourceRefWarningKind) => {
+  const count = (kind: WikiWarningKind) => {
     if (options.kinds) options.kinds[kind] = (options.kinds[kind] ?? 0) + 1
   }
   for (const raw of refs) {
@@ -360,6 +370,7 @@ function validateLinks(
   knownPages: Set<string> | undefined,
   allowDangling: boolean | undefined,
   warnings: string[],
+  kinds?: Record<string, number>,
 ): void {
   if (!knownPages) return
   const known = new Set(knownPages)
@@ -379,6 +390,7 @@ function validateLinks(
     )
   }
   warnings.push(`Dangling wiki link(s): ${list.slice(0, 8).join(", ")}.`)
+  if (kinds) kinds.danglingLinks = (kinds.danglingLinks ?? 0) + 1
 }
 
 function todayDefault(): string {
@@ -693,7 +705,7 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     throw new WikiWriteError("encoding", "Title contains U+FFFD replacement characters.")
   }
 
-  validateLinks(body, id, input.knownPages, input.allowDangling, warnings)
+  validateLinks(body, id, input.knownPages, input.allowDangling, warnings, warningKinds)
 
   const reviewed = typeof input.reviewed === "string"
     ? (DATE.test(input.reviewed) ? input.reviewed : today)
@@ -729,6 +741,7 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     warnings.push(
       `Collapsed ${index.collapsed} duplicate index.md entr${index.collapsed === 1 ? "y" : "ies"} for "${id}".`,
     )
+    warningKinds.duplicateIndexEntries = (warningKinds.duplicateIndexEntries ?? 0) + 1
   }
 
   const logEnabled = input.log !== false && action !== "unchanged"
