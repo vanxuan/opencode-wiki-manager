@@ -64,6 +64,8 @@ export interface WikiWriteInput {
   allowEncodingDamage?: boolean
   /** Append body into an existing `##`/`###` section instead of at page end. */
   appendTo?: string
+  /** Existing page ids that should link to this page (added under `## Related`). */
+  linkFrom?: string[]
   /** Error instead of warning when a sourceRef is missing or unresolved. */
   strictSourceRefs?: boolean
   /** Page ids known before this write; defaults to no link validation. */
@@ -76,6 +78,11 @@ export interface WikiSuggestedLink {
   page: string
   title: string
   why: string[]
+}
+
+export interface WikiBacklink {
+  page: string
+  action: "linked" | "already-linked"
 }
 
 export interface WikiWriteResult {
@@ -92,6 +99,8 @@ export interface WikiWriteResult {
   warningKinds: Record<string, number>
   /** Existing pages likely related by shared refs/tags, for curator linking. */
   suggestedLinks: WikiSuggestedLink[]
+  /** Requested `linkFrom` pages and whether a backlink was added or already existed. */
+  backlinks: WikiBacklink[]
   dryRun: boolean
 }
 
@@ -532,6 +541,95 @@ export function appendToSection(body: string, title: string, addition: string, p
   return merged.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n"
 }
 
+const MAX_LINK_FROM = 5
+
+function normalizeLinkFrom(raw: string[] | undefined, selfId: string): string[] {
+  if (!raw || raw.length === 0) return []
+  const ids: string[] = []
+  for (const candidate of raw) {
+    const id = validatePageId(candidate)
+    if (id === selfId) {
+      throw new WikiWriteError("invalid-input", `linkFrom cannot include the page being written ("${selfId}").`)
+    }
+    if (!ids.includes(id)) ids.push(id)
+  }
+  if (ids.length > MAX_LINK_FROM) {
+    throw new WikiWriteError("invalid-input", `linkFrom accepts at most ${MAX_LINK_FROM} pages.`)
+  }
+  return ids
+}
+
+/** Split a page into its frontmatter prefix and body, preserving the prefix text. */
+function splitRawPage(content: string): { prefix: string; body: string } {
+  const text = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+  const lines = text.split("\n")
+  if (lines[0]?.trim() !== "---") return { prefix: "", body: text }
+  for (let index = 1; index < lines.length; index++) {
+    const marker = lines[index]!.trim()
+    if (marker === "---" || marker === "...") {
+      return {
+        prefix: `${lines.slice(0, index + 1).join("\n")}\n`,
+        body: lines.slice(index + 1).join("\n"),
+      }
+    }
+  }
+  return { prefix: "", body: text }
+}
+
+/** Append one bullet at the end of a unique section (`## Related`), keeping lists tight. */
+function appendBulletToSection(body: string, title: string, bullet: string): string {
+  const wanted = normalizeHeading(title)
+  const target = sectionsOf(body).find((section) => normalizeHeading(section.title) === wanted)
+  if (!target) return `${body.trimEnd()}\n\n## ${title}\n\n${bullet}\n`
+  const lines = body.replace(/\r\n?/g, "\n").split("\n")
+  let end = lines.length
+  let fence: string | undefined
+  for (let line = target.line + 1; line < lines.length; line++) {
+    const raw = lines[line] ?? ""
+    const fenceMatch = /^\s*(```|~~~)/.exec(raw)
+    if (fenceMatch) {
+      const marker = fenceMatch[1] ?? "```"
+      if (!fence) fence = marker
+      else if (raw.trim().startsWith(fence)) fence = undefined
+      continue
+    }
+    if (fence) continue
+    const heading = /^(#{1,6})\s+/.exec(raw)
+    if (heading && heading[1]!.length <= target.level) {
+      end = line
+      break
+    }
+  }
+  let last = end - 1
+  while (last > target.line && (lines[last] ?? "").trim() === "") last--
+  const lastIsList = last > target.line && /^\s*([-*+]|\d+\.)\s+/.test(lines[last] ?? "")
+  const insert = lastIsList ? [bullet] : ["", bullet]
+  lines.splice(last + 1, 0, ...insert)
+  return `${lines.join("\n").replace(/\n+$/, "")}\n`
+}
+
+/** Add a backlink under `## Related` unless the page already links to the target. */
+function addBacklink(content: string, targetId: string, sourceId: string): { content: string; changed: boolean } {
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+  if (parseWikiLinks(wikiBody(normalized)).some((link) => normalizePageId(link.target) === targetId)) {
+    return { content, changed: false }
+  }
+  const { prefix, body } = splitRawPage(normalized)
+  const bullet = `- [[${targetId}]]`
+  const related = sectionsOf(body).filter(
+    (section) => section.level === 2 && normalizeHeading(section.title) === "related",
+  )
+  let nextBody: string
+  if (related.length === 1) {
+    nextBody = appendBulletToSection(body, "Related", bullet)
+  } else if (related.length === 0) {
+    nextBody = `${body.trimEnd()}\n\n## Related\n\n${bullet}\n`
+  } else {
+    nextBody = `${body.trimEnd()}\n\n${bullet}\n`
+  }
+  return { content: `${prefix}${nextBody}`, changed: true }
+}
+
 /** Normalize a body block for duplicate-append detection. */
 function normalizeBlock(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(/[ \t]+$/gm, "").trim()
@@ -640,6 +738,7 @@ function findSuggestedLinks(
 
 export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
   const id = validatePageId(input.page)
+  const linkFrom = normalizeLinkFrom(input.linkFrom, id)
   const mode = input.mode ?? "upsert"
   const today = input.today && DATE.test(input.today) ? input.today : todayDefault()
   const warnings: string[] = []
@@ -760,6 +859,19 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     : undefined
 
   const suggestedLinks = findSuggestedLinks(input.wikiDir, id, title, tags, sourceRefs)
+  const backlinks: WikiBacklink[] = []
+  const backlinkChanges: WikiFileChange[] = []
+  if (!(mode === "append" && duplicateAppend)) {
+    for (const sourceId of linkFrom) {
+      const source = readExisting(input.wikiDir, sourceId)
+      if (!source) {
+        throw new WikiWriteError("not-found", `linkFrom page "${sourceId}" does not exist.`)
+      }
+      const linked = addBacklink(source.content, id, sourceId)
+      backlinks.push({ page: sourceId, action: linked.changed ? "linked" : "already-linked" })
+      if (linked.changed) backlinkChanges.push({ path: source.path, content: linked.content })
+    }
+  }
 
   const result: WikiWriteResult = {
     action,
@@ -773,6 +885,7 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     warnings,
     warningKinds,
     suggestedLinks,
+    backlinks,
     dryRun: input.dryRun === true,
   }
 
@@ -781,7 +894,10 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
   // A duplicate append leaves every file as-is, including index.md and log.md.
   if (mode === "append" && duplicateAppend) return result
 
-  const changes: WikiFileChange[] = [{ path: pagePath(input.wikiDir, id), content: rendered }]
+  const changes: WikiFileChange[] = [
+    { path: pagePath(input.wikiDir, id), content: rendered },
+    ...backlinkChanges,
+  ]
   if (index.action !== "unchanged" || !existsSync(indexPath)) {
     changes.push({ path: indexPath, content: index.content })
   }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.12 - 2026-12-23
+
+- **`linkFrom` closes the orphan loop.** `wiki_ingest` now accepts `linkFrom` (up to 5 existing page ids) and adds a backlink to the new/updated page under `## Related` in the same atomic page/backlinks/index/log batch. Existing links are reported as `already-linked` and skipped, missing source pages fail with `not-found` before writing, `dryRun` reports planned backlinks, and result metadata logs `backlinks`/`backlinksAdded`. This turns `suggestedLinks` into a one-call fix for pages that would otherwise stay orphaned (as seen with `concepts/auth-otp-countdown` in the 2026-12-23 Magento log).
+- **Coverage-gap diagnostics.** With `logFindingIds`, `wiki_context` tool lines now include up to 4 clipped `missingPathSamples` (120 chars each) alongside the `missingPaths` count, so future log analysis can distinguish path typos, wrong roots, and genuine coverage gaps without changing fallback behavior or token output.
+- Validation: 140 tests on Node 24.23.0 (139 pass, 1 symlink skip; typecheck clean), covering backlink creation, existing Related sections, already-linked dedupe, atomic validation, dry-run, orphan clearing, and bounded missing-path samples.
+
 ## 0.3.11 - 2026-12-23
 
 - **Complete `warningKinds` classification.** The 2026-12-23 Magento container log showed the first 0.3.10 `wiki_ingest` (`concepts/auth-otp-countdown`) logging `warnings: 2` with `warningKinds: {"unresolvedRoots": 1}`: the orphan warning added by the tool wrapper was not classified, and dangling-link and collapsed-duplicate-index warnings were not classified either. `warningKinds` now counts every warning category (`missingRefs`, `unresolvedRoots`, `danglingLinks`, `duplicateAppend`, `duplicateIndexEntries`, `orphan`) and sums to `warnings`.

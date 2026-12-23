@@ -88,12 +88,19 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
         ...(config.gitCache ? { gitCache: config.gitCache } : {}),
       })
 
+      const missingPathSamples = brief.missingPaths
+        .slice(0, 4)
+        .map((value) => (value.length > 120 ? `${value.slice(0, 119)}…` : value))
+
       return {
         content: brief.text,
         metadata: {
           tokens: brief.tokens,
           hits: brief.hits.length,
           missingPaths: brief.missingPaths.length,
+          ...(config.logFindingIds && missingPathSamples.length > 0
+            ? { missingPathSamples }
+            : {}),
           ...(brief.fallbackHits > 0 ? { fallbackHits: brief.fallbackHits } : {}),
           ...(graphTrace
             ? { graphCached: graphTrace.cached, graphMs: graphTrace.durationMs }

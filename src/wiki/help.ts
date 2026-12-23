@@ -36,6 +36,7 @@ export function buildWikiHelp(topic: WikiHelpTopic, input: WikiPromptInput): str
         "Use `mode: \"append\"` with `appendTo: \"## Heading\"` to add to an existing section; a byte-identical block already present leaves the page unchanged.",
         "Missing `sourceRefs` warn with a `Did you mean` hint when a nearby path exists; set `strictSourceRefs: true` (or in settings) to reject them instead.",
         "Results include `suggestedLinks` (pages sharing sourceRefs/tags/title terms) so you can link related pages and avoid orphans.",
+        "`linkFrom: ['page-id']` adds a backlink from up to 5 existing pages (under `## Related`) in the same atomic write, clearing the orphan warning without editing other pages separately.",
         "Use `dryRun: true` to validate without writing. Bodies with U+FFFD or dangling links are rejected unless explicitly allowed.",
       ].join("\n")
     case "health":
@@ -45,7 +46,7 @@ export function buildWikiHelp(topic: WikiHelpTopic, input: WikiPromptInput): str
         "`wiki_status` reports layout, the logical `sourceRoots` table, and drift; `compare: \"content\"` hashes local and canonical pages in a worktree.",
         "Lint uses one bounded git walk per repository and caches by HEAD. It stays on demand.",
         "`wiki_context` does not run git unless `freshness: \"top\"` is requested.",
-        "A path with no wiki page falls back to path-term search and lists closest pages in the coverage-gap line.",
+        "A path with no wiki page falls back to path-term search and lists closest pages in the coverage-gap line; with `logFindingIds`, debug tool lines include up to 4 bounded `missingPathSamples`.",
         "`wiki_lint` reports dead refs with sourceRef suggestions and detected git renames, unresolved roots with sibling-checkout hints, focused-lint scope, and near-duplicate pages sharing the same sourceRefs.",
       ].join("\n")
     case "roles":

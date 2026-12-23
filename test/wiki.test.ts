@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { test } from "node:test"
@@ -739,6 +739,86 @@ test("wiki_ingest warningKinds classifies every warning, including orphan alongs
     Object.values(kinds).reduce((sum, count) => sum + count, 0),
     result.metadata?.warnings,
   )
+})
+
+test("wiki_ingest linkFrom adds a backlink, clears the orphan warning, and reports backlinks", async (t) => {
+  const root = fixture({
+    "index.md": page("Index", [], "2026-12-01", ["[[concepts/related]]"]),
+    "log.md": "# Wiki log\n",
+    "concepts/related.md": page("Related", [], "2026-12-01", ["[[concepts/hub]]"]),
+    "concepts/hub.md": page("Hub", [], "2026-12-01", ["[[concepts/related]]"]),
+  })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const ingest = createWikiTools({
+    wikiDir: root,
+    workspace: root,
+    displayDir: ".opencode/wiki",
+    maxPages: 20,
+    role: "isolated",
+    writes: "auto",
+  }).find((tool) => tool.name === "wiki_ingest")!
+  const result = (await ingest.execute(
+    {
+      page: "concepts/new",
+      title: "New",
+      summary: "A new page",
+      tags: ["t"],
+      sourceRefs: [],
+      body: "Body.",
+      linkFrom: ["concepts/related"],
+    },
+    { sessionID: "ses_1" },
+  )) as { content: string; metadata?: Record<string, unknown> }
+
+  assert.equal(result.metadata?.warnings, 0)
+  assert.equal(result.metadata?.warningKinds, undefined)
+  assert.equal(result.metadata?.orphans, 0)
+  assert.equal(result.metadata?.backlinks, 1)
+  assert.equal(result.metadata?.backlinksAdded, 1)
+  assert.match(result.content, /backlinks: `concepts\/related` \(linked\)/)
+  assert.match(
+    readFileSync(path.join(root, "concepts", "related.md"), "utf8"),
+    /## Related\n\n- \[\[concepts\/new\]\]/,
+  )
+})
+
+test("wiki_context logs bounded missingPathSamples only with logFindingIds", async (t) => {
+  const root = fixture({
+    "index.md": page("Index", [], "2026-12-01", ["[[concepts/tax]]"]),
+    "log.md": "# Wiki log\n",
+    "concepts/tax.md": page("Tax", ["workspace:src/tax.ts"], "2026-12-01", []),
+  })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const longPath = `src/${"nested/".repeat(15)}missing-file.ts`
+
+  const run = async (logFindingIds: boolean) => {
+    const tools = createWikiTools({
+      wikiDir: root,
+      workspace: root,
+      displayDir: ".opencode/wiki",
+      maxPages: 20,
+      logFindingIds,
+    })
+    const context = tools.find((tool) => tool.name === "wiki_context")!
+    const result = (await context.execute(
+      { query: "tax", paths: ["src/tax.ts", "src/missing-a.ts", "src/missing-b.ts", "src/missing-c.ts", longPath, "src/missing-d.ts"] },
+      { sessionID: "ses_1" },
+    )) as { metadata?: Record<string, unknown> }
+    return result.metadata
+  }
+
+  const metadata = await run(true)
+  assert.equal(metadata?.missingPaths, 5)
+  assert.ok(Array.isArray(metadata?.missingPathSamples))
+  const samples = metadata?.missingPathSamples as string[]
+  assert.equal(samples.length, 4)
+  assert.deepEqual(samples.slice(0, 3), ["src/missing-a.ts", "src/missing-b.ts", "src/missing-c.ts"])
+  assert.ok(samples[3]!.length <= 120 && samples[3]!.endsWith("…"))
+
+  const withoutIds = await run(false)
+  assert.equal(withoutIds?.missingPaths, 5)
+  assert.equal(withoutIds?.missingPathSamples, undefined)
 })
 
 test("wiki_lint separates portability from staleness and flags empty refs", async (t) => {

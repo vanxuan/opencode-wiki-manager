@@ -125,7 +125,7 @@ The plugin always reads `.opencode/wiki-manager.json` from `ctx.location.project
 | `logLevel` | string | `"error"` | `debug` adds bounded tool and graph-scan summaries (never page text). |
 | `logFile` | string | - | JSONL diagnostics path. |
 | `logMaxBytes` | integer | `0` | Rotate the log to `.1` after this size; 0 disables rotation. |
-| `logFindingIds` | boolean | `false` | Add page ids to lint/tool debug metadata. |
+| `logFindingIds` | boolean | `false` | Add page ids and bounded `missingPathSamples` to lint/tool debug metadata. |
 
 `staleDays` is a per-call argument of `wiki_status` and `wiki_lint`, not a settings option. There is no log-entry cap setting; `logMaxBytes` bounds the diagnostic JSONL file instead.
 
@@ -210,7 +210,7 @@ Cost is dominated by git: one bounded `git log` walk per repository, then a work
 
 ## Diagnostics
 
-`logLevel: "debug"` emits JSONL events: `resolved` (plugin version, settings source, `gitCache` availability), `enabled` (role, protocol, writes, tool count, `isCanonical`), `context hook` (one line per session per setup), `tool` (session id, duration, graph-cache fields, and bounded counts; never page text), `graph scan` (cache hit/miss and duration), and `command`. A thrown tool failure is a `warn` line with the tool, session, duration, and error. Lint tool lines add `missingRefs`/`unverifiedRefs` (ref counts, alongside the page counts) and `gitSlow`; `gitCached` includes durable hits after a reload. `wiki_status`, `wiki_search`, and `wiki_context` tool lines expose `graphCached`/`graphMs`, and `wiki_context` adds `freshness` plus `freshMs`/`freshGitMs`/`freshCached` when `freshness: "top"` runs git. `logMaxBytes` rotates to `.1`; `logFindingIds` adds page ids to finding metadata.
+`logLevel: "debug"` emits JSONL events: `resolved` (plugin version, settings source, `gitCache` availability), `enabled` (role, protocol, writes, tool count, `isCanonical`), `context hook` (one line per session per setup), `tool` (session id, duration, graph-cache fields, and bounded counts; never page text), `graph scan` (cache hit/miss and duration), and `command`. A thrown tool failure is a `warn` line with the tool, session, duration, and error. Lint tool lines add `missingRefs`/`unverifiedRefs` (ref counts, alongside the page counts) and `gitSlow`; `gitCached` includes durable hits after a reload. `wiki_status`, `wiki_search`, and `wiki_context` tool lines expose `graphCached`/`graphMs`, and `wiki_context` adds `freshness` plus `freshMs`/`freshGitMs`/`freshCached` when `freshness: "top"` runs git. `logMaxBytes` rotates to `.1`; `logFindingIds` adds page ids to finding metadata and up to 4 clipped `missingPathSamples` (120 chars each) to `wiki_context` tool lines. `wiki_ingest` tool lines add `backlinks`/`backlinksAdded` when `linkFrom` is used.
 
 ## Local development
 
@@ -246,6 +246,8 @@ The original wiki parser, link graph, staleness checks, and lint report are adap
 ## 0.3.10 behavior notes
 
 - `wiki_ingest` accepts `appendTo` for section-aware appends and returns `unchanged` for duplicate append blocks. Results list `suggestedLinks` (shared sourceRefs/tags/title terms). Missing `sourceRefs` warn with nearby-path or sibling-checkout hints; set `strictSourceRefs: true` (per call or in settings) to reject them. Tool metadata `warningKinds` classifies every warning (`missingRefs`, `unresolvedRoots`, `danglingLinks`, `duplicateAppend`, `duplicateIndexEntries`, `orphan`) and its counts sum to `warnings`.
+- `wiki_ingest` accepts `linkFrom` (up to 5 existing page ids) to add a backlink under `## Related` in the same rollback-capable batch. Pages that already link to the target are reported as `already-linked` and left unchanged; missing targets fail with `not-found` before any write; `dryRun` reports planned backlinks without writing. Results list `backlinks` and tool lines add `backlinks`/`backlinksAdded`, so a create can clear the orphan warning without a second edit.
+- `wiki_context` logs bounded `missingPathSamples` (up to 4, clipped at 120 chars) when `logFindingIds` is enabled; the fallback behavior and token budget are unchanged.
 - `wiki_context` falls back to path-term search for uncovered paths, shows closest pages in the coverage-gap line, and lists pages related by shared sourceRefs.
 - Search folds Latin/Vietnamese diacritics (`tr?ng th?i` matches `trang thai`).
 - `wiki_lint` adds dead-ref suggestions and git-detected renames, root hints, focused-lint scope, and near-duplicate page groups sharing the same sourceRefs. `wiki_status` lists logical `sourceRoots` and unresolved roots.

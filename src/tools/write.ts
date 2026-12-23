@@ -58,6 +58,7 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
       "Use after a durable finding: decisions, gotchas, architecture, or a changed workflow. " +
       "Provide portable sourceRefs; the tool validates links and rejects encoding damage unless explicitly allowed. " +
       "Use `mode: append` with `appendTo` to add text to a named section; duplicate append blocks leave the page unchanged. " +
+      "Use `linkFrom` to add a backlink from existing related pages in the same atomic write (fixes orphans). " +
       "Use dryRun to preview and expectedRev to avoid overwriting a concurrent edit.",
     input: {
       type: "object",
@@ -96,6 +97,11 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
         allowDangling: { type: "boolean", description: "Allow links to pages that do not exist yet." },
         allowEncodingDamage: { type: "boolean", description: "Allow U+FFFD in the body (not recommended)." },
         appendTo: { type: "string", description: "Append mode: existing ##/### heading to insert the block at the end of." },
+        linkFrom: {
+          type: "array",
+          items: { type: "string" },
+          description: "Existing page ids (up to 5) to add a backlink to this page under ## Related in the same write.",
+        },
         strictSourceRefs: { type: "boolean", description: "Error instead of warning when a sourceRef is missing or its root is unresolved." },
       },
       required: ["page"],
@@ -132,6 +138,7 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
           allowDangling: booleanValue(args.allowDangling) === true,
           allowEncodingDamage: booleanValue(args.allowEncodingDamage) === true,
           appendTo: stringValue(args.appendTo),
+          linkFrom: stringArray(args.linkFrom),
           strictSourceRefs:
             booleanValue(args.strictSourceRefs) ?? config.strictSourceRefs === true,
           knownPages,
@@ -163,6 +170,9 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
           `- index: ${result.index}`,
           `- log: ${result.log}`,
           result.dryRun ? "- no files changed" : undefined,
+          result.backlinks.length > 0
+            ? `- backlinks: ${result.backlinks.map((link) => `\`${link.page}\` (${link.action})`).join(", ")}`
+            : undefined,
           warningsLine(result.warnings),
           result.suggestedLinks.length > 0
             ? `Related pages (link if useful): ${result.suggestedLinks.map((link) => `\`${link.page}\``).join(", ")}`
@@ -185,6 +195,12 @@ export function ingestTool(config: WikiToolsConfig): ToolInfo {
               ? { warningKinds: result.warningKinds }
               : {}),
             suggestions: result.suggestedLinks.length,
+            ...(result.backlinks.length > 0
+              ? {
+                  backlinks: result.backlinks.length,
+                  backlinksAdded: result.backlinks.filter((link) => link.action === "linked").length,
+                }
+              : {}),
             ...health,
           },
         }

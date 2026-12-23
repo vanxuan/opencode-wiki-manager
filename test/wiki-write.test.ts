@@ -328,6 +328,101 @@ test("updateIndexContent matches wrapped markdown catalog entries and collapses 
   assert.equal(single.content, "- [[concepts/voice-chat-guidance-flow]] - Fresh.\n")
 })
 
+test("linkFrom adds a backlink under ## Related and preserves frontmatter", () => {
+  const dir = makeWiki()
+  const before = read(dir, "concepts/existing.md")
+  const result = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/linked",
+    title: "Linked",
+    tags: ["wiki"],
+    sourceRefs: [],
+    body: "Body.",
+    linkFrom: ["concepts/existing"],
+    today: "2026-12-23",
+  })
+  assert.equal(result.action, "created")
+  assert.deepEqual(result.backlinks, [{ page: "concepts/existing", action: "linked" }])
+  const related = read(dir, "concepts/existing.md")
+  assert.match(related, /\n## Related\n\n- \[\[concepts\/linked\]\]\n$/)
+  assert.ok(related.startsWith(before.slice(0, before.indexOf("# Existing"))))
+  assert.match(related, /lastReviewed: 2026-01-02/)
+})
+
+test("linkFrom appends to an existing ## Related section and skips existing links", () => {
+  const dir = makeWiki()
+  const source = path.join(dir, "concepts", "existing.md")
+  writeFileSync(
+    source,
+    `${read(dir, "concepts/existing.md").trimEnd()}\n\n## Related\n\n- [[concepts/other]]\n\n## Notes\n\nText.\n`,
+    "utf8",
+  )
+  writeWikiPage({ wikiDir: dir, page: "concepts/other", title: "Other", body: "Body." })
+  const first = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/linked",
+    title: "Linked",
+    body: "Body.",
+    linkFrom: ["concepts/existing", "concepts/existing"],
+  })
+  assert.equal(first.backlinks.length, 1)
+  const linked = read(dir, "concepts/existing.md")
+  assert.match(linked, /## Related\n\n- \[\[concepts\/other\]\]\n- \[\[concepts\/linked\]\]\n\n## Notes/)
+  assert.equal(linked.match(/\[\[concepts\/linked\]\]/g)?.length, 1)
+
+  const again = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/linked",
+    body: "Updated.",
+    linkFrom: ["concepts/existing"],
+  })
+  assert.deepEqual(again.backlinks, [{ page: "concepts/existing", action: "already-linked" }])
+  assert.equal(read(dir, "concepts/existing.md"), linked)
+})
+
+test("linkFrom validates target pages atomically and dryRun writes nothing", () => {
+  const dir = makeWiki()
+  const beforeExisting = read(dir, "concepts/existing.md")
+  const beforeIndex = read(dir, "index.md")
+  assert.throws(
+    () => writeWikiPage({ wikiDir: dir, page: "concepts/new", title: "New", body: "Body.", linkFrom: ["concepts/missing"] }),
+    (error: unknown) => error instanceof WikiWriteError && error.code === "not-found",
+  )
+  assert.throws(() => read(dir, "concepts/new.md"))
+  assert.equal(read(dir, "concepts/existing.md"), beforeExisting)
+  assert.equal(read(dir, "index.md"), beforeIndex)
+
+  assert.throws(
+    () => writeWikiPage({ wikiDir: dir, page: "concepts/new", title: "New", body: "Body.", linkFrom: ["concepts/new"] }),
+    (error: unknown) => error instanceof WikiWriteError && error.code === "invalid-input",
+  )
+  assert.throws(
+    () =>
+      writeWikiPage({
+        wikiDir: dir,
+        page: "concepts/new",
+        title: "New",
+        body: "Body.",
+        linkFrom: ["a", "b", "c", "d", "e", "f"],
+      }),
+    (error: unknown) => error instanceof WikiWriteError && error.code === "invalid-input",
+  )
+
+  const dry = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/new",
+    title: "New",
+    body: "Body.",
+    linkFrom: ["concepts/existing"],
+    dryRun: true,
+  })
+  assert.equal(dry.dryRun, true)
+  assert.deepEqual(dry.backlinks, [{ page: "concepts/existing", action: "linked" }])
+  assert.equal(read(dir, "concepts/existing.md"), beforeExisting)
+  assert.equal(read(dir, "index.md"), beforeIndex)
+  assert.throws(() => read(dir, "concepts/new.md"))
+})
+
 test("writeWikiPage warns when it collapses a duplicate index entry", () => {
   const dir = makeWiki()
   const indexPath = path.join(dir, "index.md")
