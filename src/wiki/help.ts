@@ -19,8 +19,9 @@ export function buildWikiHelp(topic: WikiHelpTopic, input: WikiPromptInput): str
       return [
         "## Wiki search",
         "Call `wiki_search` with a query, source paths, and/or tags.",
-        "Path matches use the page's portable `sourceRefs`; they rank above prose.",
-        "Results include page id, matched section, why, a short snippet, `lastReviewed`, and `rev`.",
+        "Path matches use the page's portable `sourceRefs` (exact path, multi-segment suffix, directory, or a rare basename); they rank above prose.",
+        "Multi-term queries require meaningful term coverage; why shows `term ... (matched/total)`, and near-duplicate sourceRef pages are penalized.",
+        "Results include page id, matched section, why, a short snippet, `lastReviewed`, and `rev`; rare terms pick the section and snippet anchor.",
         "Search folds Latin/Vietnamese diacritics (`trạng thái` matches `trang thai`).",
         "Use `wiki_context` when you want a token-budgeted brief for the current task.",
         "`index.md` and `log.md` are never content-search results; use `wiki_log` for history.",

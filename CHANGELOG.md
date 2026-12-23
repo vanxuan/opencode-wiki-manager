@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.13 - 2026-12-23
+
+- **Precision: coverage-aware multi-term search.** `wiki_search` and `wiki_context` no longer fill long natural-language queries with pages matching one common word. Multi-term lexical hits must match at least `max(2, ceil(terms × 0.3))` distinct query terms, and weak prose matches below 35% of the best pure-lexical score are dropped. `why` now prints the coverage, for example `term payment result thank (4/7)`. A query such as `OTP countdown register forgot password setting` returns only the OTP page, and `SWA-427` returns no hits instead of pages matching only `SWA`.
+- **Precision: path suffixes and common basenames.** Multi-segment paths now match sourceRef suffixes (`internal/app/wishlist/service.go` matches `bff/internal/app/wishlist/service.go` at score +6) and only fall back to a basename when that basename appears on at most two pages. Generic basenames such as `service.go` (41 pages in the 2026-12-23 Magento wiki) and `page.tsx` (23 pages) no longer boost unrelated pages in `wiki_context`.
+- **Snippets: IDF-weighted sections and rare-term anchors.** The best section is chosen by query-term IDF rather than raw counts, so a short section with a rare term beats a long section repeating a common word. The snippet window picks the position covering the highest total query-term weight and folds diacritics before searching, so rare terms stay visible.
+- **Diversity: near-duplicate sourceRefs penalty.** Pages sharing the exact same non-empty `sourceRefs` set (the same group `wiki_lint` reports) are penalized below their first owner, with `near-duplicate sourceRefs of <page>` in `why`.
+- Validation: 145 tests on Node 24.23.0 (144 pass, 1 symlink skip; typecheck clean); new `test/wiki-0313.test.ts` covers coverage filtering, weak-tail removal, suffix vs common-basename paths, rare-term section/snippet selection, and near-duplicate diversification.
+
 ## 0.3.12 - 2026-12-23
 
 - **`linkFrom` closes the orphan loop.** `wiki_ingest` now accepts `linkFrom` (up to 5 existing page ids) and adds a backlink to the new/updated page under `## Related` in the same atomic page/backlinks/index/log batch. Existing links are reported as `already-linked` and skipped, missing source pages fail with `not-found` before writing, `dryRun` reports planned backlinks, and result metadata logs `backlinks`/`backlinksAdded`. This turns `suggestedLinks` into a one-call fix for pages that would otherwise stay orphaned (as seen with `concepts/auth-otp-countdown` in the 2026-12-23 Magento log).

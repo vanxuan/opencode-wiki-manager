@@ -58,12 +58,15 @@ interface IndexedPage {
   sections: IndexedSection[]
   sectionTerms: Map<string, number>[]
   pathRefs: string[]
+  refSignature: string
   lastReviewedMs: number
 }
 
 interface SearchIndex {
   pages: IndexedPage[]
   df: Map<string, number>
+  /** Number of pages referencing each basename, for common-name detection. */
+  basenameDf: Map<string, number>
   avgLength: number
 }
 
@@ -115,6 +118,7 @@ function indexOf(graph: WikiGraph): SearchIndex {
 
   const pages: IndexedPage[] = []
   const df = new Map<string, number>()
+  const basenameDf = new Map<string, number>()
 
   for (const node of graph.pages.values()) {
     if (!node.isContent) continue
@@ -137,6 +141,18 @@ function indexOf(graph: WikiGraph): SearchIndex {
 
     for (const term of terms.keys()) df.set(term, (df.get(term) ?? 0) + 1)
 
+    const pathRefs = node.parsed.frontmatter.sourceRefs
+    const seenBasenames = new Set<string>()
+    for (const ref of pathRefs) {
+      const base = pageBasename(ref.replace(/^[^:]+:/, "").replace(/\\/g, "/")).toLowerCase()
+      if (base) seenBasenames.add(base)
+    }
+    for (const base of seenBasenames) basenameDf.set(base, (basenameDf.get(base) ?? 0) + 1)
+
+    const refSignature =
+      pathRefs.length > 0
+        ? [...new Set(pathRefs.map((ref) => ref.toLowerCase()))].sort().join("|")
+        : ""
     const length = [...terms.values()].reduce((sum, count) => sum + count, 0)
     pages.push({
       node,
@@ -144,7 +160,8 @@ function indexOf(graph: WikiGraph): SearchIndex {
       length,
       sections: node.parsed.sections.map((section) => ({ heading: section.heading, text: section.text })),
       sectionTerms,
-      pathRefs: node.parsed.frontmatter.sourceRefs,
+      pathRefs,
+      refSignature,
       lastReviewedMs: node.parsed.frontmatter.lastReviewedMs ?? 0,
     })
   }
@@ -153,6 +170,7 @@ function indexOf(graph: WikiGraph): SearchIndex {
   const index: SearchIndex = {
     pages,
     df,
+    basenameDf,
     avgLength: pages.length > 0 ? totalLength / pages.length : 0,
   }
   cache.set(graph, index)
@@ -176,7 +194,8 @@ function absoluteQueryPath(value: string, workspace?: string): string {
 
 function pathMatch(
   refs: string[],
-  queryPaths: { raw: string; rawNorm: string; abs: string; base: string }[],
+  queryPaths: { raw: string; rawNorm: string; abs: string; base: string; multiSegment: boolean }[],
+  basenameDf: Map<string, number>,
   resolver?: SourceResolver,
 ): { score: number; why: string } | undefined {
   let best: { score: number; why: string } | undefined
@@ -203,9 +222,19 @@ function pathMatch(
           consider(4, `source directory ${query.raw}`)
           continue
         }
-        if (query.base.length > 0 && pageBasename(candidate) === query.base) {
-          consider(3, `source basename ${query.base}`)
+        // A multi-segment path is often relative to a sub-root (`bff/`, `web/`).
+        // Match the suffix instead of dropping to a basename that generic files
+        // such as `service.go` share across dozens of unrelated pages.
+        if (query.multiSegment && candidate.endsWith(`/${query.rawNorm}`)) {
+          consider(6, `source path suffix ${query.raw}`)
         }
+      }
+      if (
+        query.base.length > 0 &&
+        (!query.multiSegment || (basenameDf.get(query.base) ?? 0) <= 2) &&
+        candidates.some((candidate) => pageBasename(candidate) === query.base)
+      ) {
+        consider(3, `source basename ${query.base}`)
       }
     }
   }
@@ -213,20 +242,25 @@ function pathMatch(
   return best
 }
 
+function termIdf(index: SearchIndex, term: string): number {
+  const count = index.pages.length || 1
+  const df = index.df.get(term) ?? 0
+  return Math.log(1 + (count - df + 0.5) / (df + 0.5))
+}
+
 function bm25(
   index: SearchIndex,
   page: IndexedPage,
   queryTerms: string[],
+  idfByTerm: Map<string, number>,
 ): { score: number; matched: string[] } {
   let score = 0
   const matched: string[] = []
-  const count = index.pages.length || 1
 
   for (const term of queryTerms) {
     const tf = page.terms.get(term)
     if (!tf) continue
-    const df = index.df.get(term) ?? 0
-    const idf = Math.log(1 + (count - df + 0.5) / (df + 0.5))
+    const idf = idfByTerm.get(term) ?? termIdf(index, term)
     const denominator = tf + K1 * (1 - B + (B * page.length) / (index.avgLength || 1))
     score += idf * ((tf * (K1 + 1)) / denominator)
     matched.push(term)
@@ -235,13 +269,26 @@ function bm25(
   return { score, matched }
 }
 
-function bestSection(page: IndexedPage, queryTerms: string[], fallback: string): { heading: string; text: string } {
+function bestSection(
+  page: IndexedPage,
+  queryTerms: string[],
+  idfByTerm: Map<string, number>,
+  fallback: string,
+): { heading: string; text: string } {
   let bestIndex = -1
   let bestScore = 0
   for (let index = 0; index < page.sections.length; index += 1) {
     const terms = page.sectionTerms[index]
     let score = 0
-    for (const term of queryTerms) score += terms?.get(term) ?? 0
+    let covered = 0
+    for (const term of queryTerms) {
+      const tf = terms?.get(term) ?? 0
+      if (tf <= 0) continue
+      covered += 1
+      // Rare terms should select the section, not just repeated common ones.
+      score += (idfByTerm.get(term) ?? 1) * (1 + Math.log(1 + tf))
+    }
+    score += covered * 0.1
     if (score > bestScore) {
       bestScore = score
       bestIndex = index
@@ -254,19 +301,48 @@ function bestSection(page: IndexedPage, queryTerms: string[], fallback: string):
   }
 }
 
-function snippet(text: string, terms: string[], maxChars = 280): string {
+function snippet(
+  text: string,
+  terms: string[],
+  idfByTerm: Map<string, number>,
+  maxChars = 280,
+): string {
   const flat = text.replace(/\s+/g, " ").trim()
   if (flat.length <= maxChars) return flat
 
-  const lower = flat.toLowerCase()
-  let match = -1
+  const lower = foldDiacritics(flat).toLowerCase()
+  const starts: number[] = []
   for (const term of terms) {
-    const index = lower.indexOf(term.toLowerCase())
-    if (index >= 0 && (match < 0 || index < match)) match = index
+    let from = 0
+    let found = 0
+    while (found < 3) {
+      const index = lower.indexOf(term, from)
+      if (index < 0) break
+      starts.push(Math.max(0, index - Math.floor(maxChars / 3)))
+      from = index + term.length
+      found += 1
+    }
   }
-  if (match < 0) return `${flat.slice(0, maxChars - 1).trimEnd()}...`
+  if (starts.length === 0) return `${flat.slice(0, maxChars - 1).trimEnd()}...`
 
-  const start = Math.max(0, match - Math.floor(maxChars / 3))
+  // Pick the window covering the highest total query-term weight, so a snippet
+  // anchored on a rare term beats one that only catches a common prefix word.
+  let bestStart = starts[0]!
+  let bestScore = -1
+  for (const start of starts) {
+    const end = Math.min(flat.length, start + maxChars)
+    const window = lower.slice(start, end)
+    let score = 0
+    for (const term of terms) {
+      if (window.includes(term)) score += idfByTerm.get(term) ?? 1
+    }
+    if (score > bestScore || (score === bestScore && start < bestStart)) {
+      bestScore = score
+      bestStart = start
+    }
+  }
+
+  const start = Math.max(0, Math.min(bestStart, flat.length - maxChars))
   const end = Math.min(flat.length, start + maxChars)
   return `${start > 0 ? "..." : ""}${flat.slice(start, end).trim()}${end < flat.length ? "..." : ""}`
 }
@@ -288,27 +364,39 @@ export function searchWiki(
   const queryTerms = [...new Set(tokenizeWikiText(query))].slice(0, MAX_QUERY_TERMS)
   const catalog = query.length === 0 && rawPaths.length === 0 && wantedTags.length === 0
   const index = indexOf(graph)
+  const idfByTerm = new Map(queryTerms.map((term) => [term, termIdf(index, term)]))
   const queryPaths = rawPaths.map((raw) => {
     const abs = absoluteQueryPath(raw, context.workspace)
-    return { raw, rawNorm: normalizeMatchPath(raw), abs, base: pageBasename(abs) }
+    const rawNorm = normalizeMatchPath(raw)
+    return { raw, rawNorm, abs, base: pageBasename(abs), multiSegment: rawNorm.includes("/") }
   })
+  const minMatched = queryTerms.length > 1 ? Math.max(2, Math.ceil(queryTerms.length * 0.3)) : 1
 
-  const hits: WikiSearchHit[] = []
+  const candidates: {
+    hit: WikiSearchHit
+    lexicalScore: number
+    hasSignal: boolean
+    lastReviewedMs: number
+    refSignature: string
+  }[] = []
+
   for (const page of index.pages) {
     if (wantedTags.length > 0) {
       const tags = page.node.parsed.frontmatter.tags.map((tag) => tag.toLowerCase())
       if (!wantedTags.every((tag) => tags.includes(tag))) continue
     }
 
-    const pathHit = pathMatch(page.pathRefs, queryPaths, context.resolver)
+    const pathHit = pathMatch(page.pathRefs, queryPaths, index.basenameDf, context.resolver)
     if (!catalog && queryTerms.length === 0 && !pathHit && wantedTags.length === 0) continue
 
     const lexical = queryTerms.length > 0
-      ? bm25(index, page, queryTerms)
+      ? bm25(index, page, queryTerms, idfByTerm)
       : { score: 0, matched: [] as string[] }
-    if (!catalog && queryTerms.length > 0 && lexical.matched.length === 0 && !pathHit && wantedTags.length === 0) {
-      continue
-    }
+    const hasSignal = Boolean(pathHit) || wantedTags.length > 0
+    if (!catalog && queryTerms.length > 0 && lexical.matched.length === 0 && !hasSignal) continue
+    // Require meaningful term coverage for pure prose matches. Otherwise a long
+    // natural-language query fills up with pages matching one ubiquitous word.
+    if (!catalog && queryTerms.length > 1 && !hasSignal && lexical.matched.length < minMatched) continue
 
     let score = lexical.score + (pathHit?.score ?? 0)
     const why: string[] = []
@@ -317,7 +405,14 @@ export function searchWiki(
       score += wantedTags.length * 5
       why.push(`tag ${wantedTags.join("+")}`)
     }
-    if (lexical.matched.length > 0) why.push(`term ${lexical.matched.slice(0, 3).join(" ")}`)
+    if (lexical.matched.length > 0) {
+      if (queryTerms.length > 1) {
+        score += (lexical.matched.length / queryTerms.length) * 0.75
+        why.push(`term ${lexical.matched.slice(0, 3).join(" ")} (${lexical.matched.length}/${queryTerms.length})`)
+      } else {
+        why.push(`term ${lexical.matched.slice(0, 3).join(" ")}`)
+      }
+    }
     if (score <= 0 && !catalog) continue
 
     // Small freshness signal: recently reviewed pages are more trustworthy.
@@ -327,31 +422,70 @@ export function searchWiki(
 
     score += Math.log(1 + page.node.inbound.length) * 0.5
 
-    const section = bestSection(page, queryTerms, page.node.parsed.frontmatter.title ?? page.node.title)
+    const section = bestSection(page, queryTerms, idfByTerm, page.node.parsed.frontmatter.title ?? page.node.title)
     const pageSnippet = catalog
       ? page.node.parsed.summary ?? section.text
       : section.text.length > 0 ? section.text : page.node.parsed.summary ?? ""
 
-    hits.push({
-      page: page.node.id,
-      title: page.node.title,
-      section: section.heading,
-      score: Math.round(score * 1000) / 1000,
-      why: why.length > 0 ? why : ["catalog"],
-      snippet: snippet(pageSnippet, queryTerms),
-      sourceRefs: page.node.parsed.frontmatter.sourceRefs.slice(0, 8),
-      lastReviewed: page.node.parsed.frontmatter.lastReviewedRaw,
-      rev: revision(page.node.content),
+    candidates.push({
+      hit: {
+        page: page.node.id,
+        title: page.node.title,
+        section: section.heading,
+        score: Math.round(score * 1000) / 1000,
+        why: why.length > 0 ? why : ["catalog"],
+        snippet: snippet(pageSnippet, queryTerms, idfByTerm),
+        sourceRefs: page.node.parsed.frontmatter.sourceRefs.slice(0, 8),
+        lastReviewed: page.node.parsed.frontmatter.lastReviewedRaw,
+        rev: revision(page.node.content),
+      },
+      lexicalScore: lexical.score,
+      hasSignal,
+      lastReviewedMs: page.lastReviewedMs,
+      refSignature: page.refSignature,
     })
   }
 
-  hits.sort((left, right) => {
-    if (right.score !== left.score) return right.score - left.score
-    const leftDate = graph.pages.get(left.page)?.parsed.frontmatter.lastReviewedMs ?? 0
-    const rightDate = graph.pages.get(right.page)?.parsed.frontmatter.lastReviewedMs ?? 0
-    if (rightDate !== leftDate) return rightDate - leftDate
-    return left.page.localeCompare(right.page)
-  })
+  // Drop weak lexical tail matches relative to the best prose match.
+  const topPureLexical = candidates
+    .filter((candidate) => !candidate.hasSignal)
+    .reduce((max, candidate) => Math.max(max, candidate.lexicalScore), 0)
+  const filtered =
+    !catalog && queryTerms.length > 1 && topPureLexical > 0
+      ? candidates.filter(
+          (candidate) =>
+            candidate.hasSignal || candidate.lexicalScore >= topPureLexical * 0.35,
+        )
+      : candidates
 
-  return { hits: hits.slice(0, limit), terms: queryTerms, catalog }
+  const compare = (
+    left: { hit: WikiSearchHit; lastReviewedMs: number },
+    right: { hit: WikiSearchHit; lastReviewedMs: number },
+  ): number => {
+    if (right.hit.score !== left.hit.score) return right.hit.score - left.hit.score
+    if (right.lastReviewedMs !== left.lastReviewedMs) return right.lastReviewedMs - left.lastReviewedMs
+    return left.hit.page.localeCompare(right.hit.page)
+  }
+  filtered.sort(compare)
+
+  // Soft diversity: pages sharing the exact same sourceRefs set are
+  // near-duplicates (also reported by wiki_lint); keep them below the owner.
+  const signatureOwners = new Map<string, string>()
+  for (const candidate of filtered) {
+    if (!candidate.refSignature) continue
+    const owner = signatureOwners.get(candidate.refSignature)
+    if (!owner) {
+      signatureOwners.set(candidate.refSignature, candidate.hit.page)
+      continue
+    }
+    candidate.hit.score = Math.round(candidate.hit.score * 0.65 * 1000) / 1000
+    candidate.hit.why.push(`near-duplicate sourceRefs of ${owner}`)
+  }
+  filtered.sort(compare)
+
+  return {
+    hits: filtered.slice(0, limit).map((candidate) => candidate.hit),
+    terms: queryTerms,
+    catalog,
+  }
 }

@@ -171,7 +171,7 @@ Writes go through one ordered batch: page, `index.md`, `log.md`. If a rename fai
 
 ## Search and brief
 
-`wiki_search` scores title x4, tags x3, headings x2, and body, with BM25 and a small graph/freshness bonus. Exact source path +8, directory prefix +4, basename +3, and each required tag +5. `index.md` and `log.md` are excluded. Results include `why`, a bounded snippet, `lastReviewed`, and `rev`.
+`wiki_search` scores title x4, tags x3, headings x2, and body, with BM25 and a small graph/freshness bonus. Exact source path +8, multi-segment path suffix +6, directory prefix +4, rare/unique basename +3 (common names like `service.go` do not match a multi-segment path by basename), and each required tag +5. Multi-term queries require meaningful coverage (at least `max(2, ceil(terms × 0.3))` terms for pure prose hits) and drop weak tail matches below 35% of the best lexical score; `why` shows `term ... (matched/total)`. The matching section and snippet are IDF-weighted around rare query terms, and pages sharing the exact same `sourceRefs` set are penalized as near-duplicates. `index.md` and `log.md` are excluded. Results include `why`, a bounded snippet, `lastReviewed`, and `rev`.
 
 `wiki_context` builds a brief:
 
@@ -251,6 +251,7 @@ The original wiki parser, link graph, staleness checks, and lint report are adap
 - `wiki_context` falls back to path-term search for uncovered paths, shows closest pages in the coverage-gap line, and lists pages related by shared sourceRefs.
 - Search folds Latin/Vietnamese diacritics (`tr?ng th?i` matches `trang thai`).
 - `wiki_lint` adds dead-ref suggestions and git-detected renames, root hints, focused-lint scope, and near-duplicate page groups sharing the same sourceRefs. `wiki_status` lists logical `sourceRoots` and unresolved roots.
+- Search (0.3.13) drops low-coverage/weak-tail multi-term matches, shows `(matched/total)` coverage in `why`, matches multi-segment path suffixes before falling back to rare basenames, picks sections/snippets by IDF with rare-term anchors, and penalizes near-duplicate sourceRef pages.
 
 ## Contributing
 
