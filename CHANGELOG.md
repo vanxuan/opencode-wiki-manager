@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.4.0 - 2026-12-25
+
+- **Typed team records: knowledge, skill, and instruction.** Content frontmatter
+  gains `kind` (`knowledge` default, `skill`, `instruction`) and `summary`;
+  legacy four-key pages still load, default to `knowledge`, and are
+  self-cataloged once rewritten. `wiki_search` and `wiki_context` accept a
+  `kind` filter and expose `kind` on hits/briefs; the digest lists record-kind
+  counts plus skill/instruction playbooks; `wiki_status` and `wiki_lint` report
+  `Records by kind`. Invalid kinds are rejected on write and flagged in
+  frontmatter.
+- **Full create/update/delete CRUD.** `wiki_ingest` adds `mode: "update"`
+  (existing record required; omitted title/kind/tags/refs/body/review date are
+  preserved, metadata-only edits supported) and returns `kind`, `summary`,
+  `log: "recorded" | "skipped"`, and `logEntry` instead of `index`. New
+  `wiki_delete` tool + `deleteWikiPage` removes a record with `expectedRev`
+  conflicts, `dryRun`, `not-found`, inbound-link warnings (`danglingInbound`),
+  and a `delete` log entry; linking records are reported, never rewritten.
+  Both write tools are registered only outside `reader`/`writes: "off"`.
+- **Merge-safe catalog and history; no shared file rewrites.** Writes and
+  deletes never touch legacy `index.md` or `log.md`. The catalog is derived
+  from record frontmatter; legacy `index.md` is read-only fallback for
+  summaries and membership, and duplicate or missing-file index entries are
+  ignored (no findings, no collapsing). Every write, delete, and `wiki_log
+  append` creates one immutable timestamped file under `log/`; `wiki_log
+  recent`, `wiki_status`, and the digest read legacy `log.md` plus `log/`
+  entries in date order, and content scans skip `log/`. A real two-branch git
+  merge adding records and log entries is conflict-free.
+- **Guidance and docs.** Minimal prompt (<1,200 chars) covers the three kinds,
+  CRUD, `wiki_delete`, and merge-safe storage; compact/full prompts,
+  `wiki_help`, `/wiki seed|lint|review|sync`, and the capture nudge direct
+  agents to typed records and away from hand-editing `index.md`/`log.md`.
+  README, package description/version, and historical behavior notes updated.
+- Validation: 171 tests (170 pass, 1 symlink skip on Windows; typecheck clean),
+  including new `test/wiki-040.test.ts` acceptance coverage AC-1..AC-8;
+  legacy tests intentionally updated for removed index/log write behavior and
+  tools/registrations count (9 tools for writers, 7 for read-only, 11
+  registrations).
+
 ## 0.3.15 - 2026-12-25
 
 - **Recall: path-first briefs and a surface that shows trust signals.** Source

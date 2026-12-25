@@ -3,12 +3,18 @@
  *
  * Pure functions over strings; filesystem scanning lives in `graph.ts`. The
  * frontmatter reader is deliberately minimal because the wiki protocol defines
- * exactly four keys, so a purpose-built parser avoids a YAML dependency.
+ * a small fixed key set (legacy pages carry the original four keys and default
+ * to `kind: knowledge`), so a purpose-built parser avoids a YAML dependency.
  *
  * Link extraction ignores fenced code blocks and inline code spans: the wiki
  * protocol quotes literal `[[wiki/page-name]]` examples, and counting those as
  * links would poison every orphan and dangling-link report.
  */
+
+import {
+  normalizeRecordKind,
+  type WikiRecordKind,
+} from "./records.js"
 
 /** A single `[[target]]`, `[[target|alias]]`, or `[[target#anchor]]` link. */
 export interface WikiLink {
@@ -28,11 +34,17 @@ export interface FrontmatterIssue {
   message: string
 }
 
-/** Frontmatter of a wiki page, parsed against the four protocol keys. */
+/** Frontmatter of a wiki record, parsed against the protocol keys. */
 export interface ParsedFrontmatter {
   /** Whether a `---` delimited block was present at the top of the file. */
   present: boolean
   title?: string
+  /** Typed record kind; absent on legacy pages (which default to knowledge). */
+  kind?: WikiRecordKind
+  /** Raw `kind` value when present (kept to explain invalid values). */
+  kindRaw?: string
+  /** Persisted catalog summary; falls back to the legacy index or first paragraph. */
+  summary?: string
   tags: string[]
   sourceRefs: string[]
   /** Raw `lastReviewed` value as written (kept for display). */
@@ -98,10 +110,15 @@ export function pageBasename(pageId: string): string {
 /** Strip surrounding single or double quotes and whitespace from a scalar. */
 function unquote(value: string): string {
   const v = value.trim()
-  if (
-    v.length >= 2 &&
-    ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))
-  ) {
+  if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(v) as unknown
+      if (typeof parsed === "string") return parsed.trim()
+    } catch {
+      // Fall through to the simple quote strip for hand-written values.
+    }
+  }
+  if (v.length >= 2 && v.startsWith("'") && v.endsWith("'")) {
     return v.slice(1, -1).trim()
   }
   return v
@@ -217,6 +234,28 @@ export function parseFrontmatter(content: string): ParsedFrontmatter {
       case "title":
         result.title = unquote(value) || undefined
         break
+      case "kind": {
+        const rawKind = unquote(value)
+        result.kindRaw = rawKind
+        if (rawKind.length === 0) {
+          result.issues.push({ key, message: 'required key "kind" is empty' })
+        } else {
+          const normalized = normalizeRecordKind(rawKind)
+          if (normalized) result.kind = normalized
+          else {
+            result.issues.push({
+              key,
+              message: `kind must be one of knowledge, skill, instruction (found "${rawKind}")`,
+            })
+          }
+        }
+        break
+      }
+      case "summary": {
+        const summary = unquote(value).replace(/\s+/g, " ").trim()
+        if (summary.length > 0) result.summary = summary
+        break
+      }
       case "tags":
       case "sourceRefs": {
         if (value.length === 0) {

@@ -10,6 +10,12 @@ import { computeHotUncovered, type HotUncoveredResult } from "./coverage.js"
 import type { GitWalkCache } from "./git.js"
 import { normalizePageId } from "./page-parse.js"
 import { analyzePageHealth, formatByteSize, PAGE_H2_WARN_COUNT, PAGE_SIZE_WARN_BYTES } from "./page-health.js"
+import {
+  emptyRecordKindCounts,
+  formatRecordKindCounts,
+  recordKindOf,
+  type WikiRecordKindCounts,
+} from "./records.js"
 import { createSourceResolver } from "./source-refs.js"
 import {
   computeStaleness,
@@ -55,12 +61,12 @@ export interface WikiLintReport {
   exists: boolean
   pageCount: number
   contentPages: number
+  /** Typed record counts by kind (knowledge, skill, instruction). */
+  recordKinds: WikiRecordKindCounts
   truncated: boolean
   orphans: string[]
   dangling: WikiGraph["dangling"]
   uncataloged: string[]
-  duplicateCatalogEntries: WikiGraph["duplicateCatalogEntries"]
-  indexEntriesMissingFile: WikiGraph["indexEntriesMissingFile"]
   pagesMissingFrontmatter: string[]
   frontmatterIssues: { id: string; message: string }[]
   /** Content pages with no sourceRefs; they can never go stale. */
@@ -107,12 +113,11 @@ export async function lintWiki(
       exists: false,
       pageCount: 0,
       contentPages: 0,
+      recordKinds: emptyRecordKindCounts(),
       truncated: false,
       orphans: [],
       dangling: [],
       uncataloged: [],
-      duplicateCatalogEntries: [],
-      indexEntriesMissingFile: [],
       pagesMissingFrontmatter: [],
       frontmatterIssues: [],
       emptyRefs: [],
@@ -145,6 +150,10 @@ export async function lintWiki(
   })
   const counts = stalenessCounts(staleness)
   const contentPages = [...graph.pages.values()].filter((page) => page.isContent).length
+  const recordKinds = emptyRecordKindCounts()
+  for (const page of graph.pages.values()) {
+    if (page.isContent) recordKinds[recordKindOf(page.kind)] += 1
+  }
   const focusedContent = [...graph.pages.values()].filter(
     (page) => page.isContent && inFocus(page.id),
   )
@@ -207,7 +216,6 @@ export async function lintWiki(
     graph.orphans.length +
     graph.dangling.length +
     graph.uncataloged.length +
-    graph.duplicateCatalogEntries.length +
     graph.pagesMissingFrontmatter.length +
     graph.frontmatterIssues.length +
     counts.stale +
@@ -224,12 +232,11 @@ export async function lintWiki(
     exists: true,
     pageCount: graph.pageCount,
     contentPages,
+    recordKinds,
     truncated: graph.truncated,
     orphans: graph.orphans,
     dangling: graph.dangling,
     uncataloged: graph.uncataloged,
-    duplicateCatalogEntries: graph.duplicateCatalogEntries,
-    indexEntriesMissingFile: graph.indexEntriesMissingFile,
     pagesMissingFrontmatter: graph.pagesMissingFrontmatter,
     frontmatterIssues: graph.frontmatterIssues,
     emptyRefs,
@@ -288,6 +295,7 @@ export function formatLintReport(report: WikiLintReport, cap = 25): string {
         ? ` | portability warnings: **${report.portability.length}**`
         : ""),
   )
+  lines.push(`Records by kind: ${formatRecordKindCounts(report.recordKinds)}`)
   lines.push("")
 
   const stalePages = report.staleness.pages.filter((page) => page.state === "stale")
@@ -406,24 +414,10 @@ export function formatLintReport(report: WikiLintReport, cap = 25): string {
   }
 
   lines.push(
-    `- **Uncataloged** (content page not linked from index.md): ${report.uncataloged.length}`,
+    `- **Uncataloged** (record has no kind/summary and no legacy index entry): ${report.uncataloged.length}`,
   )
   if (report.uncataloged.length > 0) {
     lines.push(`    ${cappedList(report.uncataloged, cap)}`)
-  }
-
-  if (report.duplicateCatalogEntries.length > 0) {
-    lines.push(
-      `- **Duplicate index entries** (page cataloged more than once): ${report.duplicateCatalogEntries.length}`,
-    )
-    lines.push(`    ${cappedList(report.duplicateCatalogEntries, cap)}`)
-  }
-
-  if (report.indexEntriesMissingFile.length > 0) {
-    lines.push(`- **index.md entries with no file**: ${report.indexEntriesMissingFile.length}`)
-    for (const dangling of report.indexEntriesMissingFile.slice(0, cap)) {
-      lines.push(`    index.md -> [[${dangling.raw}]]`)
-    }
   }
 
   lines.push(`- **Pages without frontmatter**: ${report.pagesMissingFrontmatter.length}`)

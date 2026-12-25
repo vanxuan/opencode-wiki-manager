@@ -2,6 +2,7 @@
 import { existsSync } from "node:fs"
 import type { ToolInfo } from "../context.js"
 import { getWikiGraph } from "../wiki/graph.js"
+import { normalizeRecordKind, WIKI_RECORD_KINDS } from "../wiki/records.js"
 import { searchWiki, type WikiSearchHit } from "../wiki/search.js"
 import {
   integerValue,
@@ -21,7 +22,7 @@ function formatHit(hit: WikiSearchHit, index: number): string {
     `   why: ${hit.why.join("; ")}`,
   ]
   if (hit.section.length > 0) lines.push(`   section: ${hit.section}`)
-  lines.push(`   score: ${hit.score} | reviewed: ${hit.lastReviewed ?? "unknown"}`)
+  lines.push(`   kind: ${hit.kind} | score: ${hit.score} | reviewed: ${hit.lastReviewed ?? "unknown"}`)
   if (hit.sourceRefs.length > 0) lines.push(`   refs: ${hit.sourceRefs.join(", ")}`)
   if (hit.snippet.length > 0) lines.push(`   ${hit.snippet}`)
   return lines.join("\n")
@@ -31,8 +32,9 @@ export function searchTool(config: WikiToolsConfig): ToolInfo {
   const tool: ToolInfo = {
     name: WIKI_SEARCH_TOOL,
     description:
-      `Find wiki pages and sections at \`${config.displayDir}\` by query, source path, or tags. ` +
-      "Path matches come from portable sourceRefs and rank above prose; results include why, a short snippet, lastReviewed, and rev. " +
+      `Find wiki records and sections at \`${config.displayDir}\` by query, source path, tag, or record kind. ` +
+      "Kinds are knowledge (facts/decisions), skill (runbooks/procedures), and instruction (rules/constraints). " +
+      "Path matches come from portable sourceRefs and rank above prose; results include kind, why, a short snippet, lastReviewed, and rev. " +
       "Use `wiki_context` when you need a task brief rather than a list.",
     input: {
       type: "object",
@@ -48,6 +50,11 @@ export function searchTool(config: WikiToolsConfig): ToolInfo {
           items: { type: "string" },
           description: "Require all of these tags (case-insensitive).",
         },
+        kind: {
+          type: "string",
+          enum: [...WIKI_RECORD_KINDS],
+          description: "Restrict results to one typed record kind.",
+        },
         limit: { type: "integer", minimum: 1, maximum: 20, description: "Maximum page hits (default 6)." },
         format: { type: "string", enum: ["markdown", "json"], description: "Result format (default markdown)." },
       },
@@ -59,11 +66,19 @@ export function searchTool(config: WikiToolsConfig): ToolInfo {
       const query = stringValue(args.query)
       const paths = stringArray(args.paths)
       const tags = stringArray(args.tags)
+      const rawKind = stringValue(args.kind)
+      const kind = rawKind ? normalizeRecordKind(rawKind) : undefined
+      if (rawKind && !kind) {
+        return {
+          content: `Unknown kind "${rawKind}". Use one of: ${WIKI_RECORD_KINDS.join(", ")}.`,
+          metadata: { error: true },
+        }
+      }
       const limit = Math.max(1, Math.min(20, integerValue(args.limit) ?? 6))
       const format = stringValue(args.format) === "json" ? "json" : "markdown"
 
-      if (!query && !paths?.length && !tags?.length) {
-        return { content: "Provide at least one of: query, paths, tags." }
+      if (!query && !paths?.length && !tags?.length && !kind) {
+        return { content: "Provide at least one of: query, paths, tags, kind." }
       }
 
       let graphTrace: { cached: boolean; durationMs: number } | undefined
@@ -75,7 +90,7 @@ export function searchTool(config: WikiToolsConfig): ToolInfo {
       })
       const result = searchWiki(
         graph,
-        { query, paths, tags, limit },
+        { query, paths, tags, ...(kind ? { kind } : {}), limit },
         { resolver: sourceResolver(config), workspace: config.workspace },
       )
       const graphMeta = graphTrace
@@ -88,6 +103,7 @@ export function searchTool(config: WikiToolsConfig): ToolInfo {
           metadata: {
             hits: result.hits.length,
             terms: result.terms.length,
+            ...(kind ? { kind } : {}),
             ...graphMeta,
             ...(config.logFindingIds ? { pageIds: result.hits.map((hit) => hit.page) } : {}),
           },
@@ -97,13 +113,16 @@ export function searchTool(config: WikiToolsConfig): ToolInfo {
       const body = result.hits.length > 0
         ? result.hits.map(formatHit).join("\n\n")
         : result.catalog
-          ? "No content pages found."
+          ? kind
+            ? `No ${kind} records found.`
+            : "No content pages found."
           : "No page matched. Try a broader query, a source path, or `wiki_context`."
       return {
         content: `## Wiki search\n\n${body}`,
         metadata: {
           hits: result.hits.length,
           terms: result.terms.length,
+          ...(kind ? { kind } : {}),
           ...graphMeta,
           ...(config.logFindingIds ? { pageIds: result.hits.map((hit) => hit.page) } : {}),
         },

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import test from "node:test"
@@ -39,13 +39,19 @@ test("recent returns the last entries and filters by query or op", async () => {
   assert.match(filtered.content, /No matching log entries/)
 })
 
-test("append writes one typed entry and recent sees it", async () => {
+test("append writes one immutable entry file and recent sees it without touching legacy log.md", async () => {
   const dir = makeWiki()
+  const legacyBefore = readFileSync(path.join(dir, "log.md"), "utf8")
   const tool = logTool(config(dir))
   const result = await call(tool, { action: "append", op: "fix", title: "New fix", details: ["Changed two."] })
   assert.match(result.content, /New fix/)
-  assert.match(readFileSync(path.join(dir, "log.md"), "utf8"), /## \[\d{4}-\d{2}-\d{2}\] fix \| New fix/)
-  assert.match(readFileSync(path.join(dir, "log.md"), "utf8"), /- Changed two\./)
+  assert.equal(readFileSync(path.join(dir, "log.md"), "utf8"), legacyBefore)
+
+  const entries = readdirSync(path.join(dir, "log")).filter((name) => name.endsWith(".md"))
+  assert.equal(entries.length, 1)
+  const entryText = readFileSync(path.join(dir, "log", entries[0]!), "utf8")
+  assert.match(entryText, /## \[\d{4}-\d{2}-\d{2}\] fix \| New fix/)
+  assert.match(entryText, /- Changed two\./)
 
   const recent = await call(tool, { action: "recent", limit: 1 })
   assert.match(recent.content, /New fix/)

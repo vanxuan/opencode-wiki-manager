@@ -7,6 +7,12 @@
  * agent what the wiki roughly contains without opening any page.
  */
 import type { WikiGraph } from "./graph.js"
+import { recentLogHeadings } from "./log.js"
+import {
+  emptyRecordKindCounts,
+  formatRecordKindCounts,
+  recordKindOf,
+} from "./records.js"
 
 export interface WikiDigestInput {
   graph: WikiGraph
@@ -46,28 +52,40 @@ export function buildWikiDigest(input: WikiDigestInput): string {
     .sort()
   const latestReview = reviewed.at(-1)
 
-  const log = graph.pages.get("log")?.content ?? ""
-  const recent = log
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => /^##\s+\S/.test(line))
-    .map((line) => clip(line.replace(/^##\s+/, ""), MAX_LOG_CHARS))
-    .slice(-MAX_LOG_ENTRIES)
+  const kindCounts = emptyRecordKindCounts()
+  for (const page of content) kindCounts[recordKindOf(page.kind)] += 1
+
+  const recent = recentLogHeadings(graph.wikiDir, MAX_LOG_ENTRIES).map((heading) =>
+    clip(heading, MAX_LOG_CHARS),
+  )
 
   const hubs = [...content]
     .sort((left, right) => right.inbound.length - left.inbound.length || left.id.localeCompare(right.id))
     .slice(0, MAX_HUBS)
     .map((page) => page.id)
 
+  // Shared skills and instructions are the most actionable team records; list
+  // a few explicitly so another session can jump straight to them.
+  const playbooks = content
+    .filter((page) => page.kind === "skill" || page.kind === "instruction")
+    .sort(
+      (left, right) =>
+        (right.parsed.frontmatter.lastReviewedMs ?? 0) - (left.parsed.frontmatter.lastReviewedMs ?? 0) ||
+        left.id.localeCompare(right.id),
+    )
+    .slice(0, 4)
+    .map((page) => `${page.id} (${page.kind})`)
+
   const stats = [
     `${content.length} content page${content.length === 1 ? "" : "s"}`,
+    `kinds: ${formatRecordKindCounts(kindCounts)}`,
     ...(directories.length > 0 ? [directories.join(", ")] : []),
     ...(latestReview ? [`latest review ${latestReview}`] : []),
   ]
   const lines = ["## Wiki digest", `${stats.join(" | ")}.`]
+  if (playbooks.length > 0) lines.push(`Playbooks: ${playbooks.join(", ")}.`)
   if (recent.length > 0) lines.push(`Recent log: ${recent.join("; ")}.`)
   lines.push(`Hubs: ${hubs.join(", ")}.`)
-  lines.push("Use `wiki_context` with paths and the task for a brief; `wiki_search` for a focused lookup.")
+  lines.push("Use `wiki_context` with paths and the task for a brief; `wiki_search` for a focused lookup or `kind` filter.")
   return lines.join("\n")
 }

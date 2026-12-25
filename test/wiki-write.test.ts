@@ -4,11 +4,10 @@ import { tmpdir } from "node:os"
 import * as path from "node:path"
 import test from "node:test"
 import { parseWikiPage } from "../src/wiki/page-parse.js"
+import { createLogEntryFile, readLogEntries, renderLogEntry } from "../src/wiki/log.js"
 import { createSourceResolver } from "../src/wiki/source-refs.js"
 import {
-  appendLogContent,
   pageRevision,
-  updateIndexContent,
   validatePageId,
   WikiWriteError,
   writeWikiPage,
@@ -57,8 +56,10 @@ function makeWiki(): string {
 
 const read = (dir: string, relative: string) => readFileSync(path.join(dir, relative), "utf8")
 
-test("writeWikiPage creates a page, index entry, and log entry", () => {
+test("writeWikiPage creates a typed record and an immutable log entry without touching shared files", () => {
   const dir = makeWiki()
+  const beforeIndex = read(dir, "index.md")
+  const beforeLog = read(dir, "log.md")
   const result = writeWikiPage({
     wikiDir: dir,
     page: "concepts/new",
@@ -72,15 +73,19 @@ test("writeWikiPage creates a page, index entry, and log entry", () => {
   })
 
   assert.equal(result.action, "created")
-  assert.equal(result.index, "inserted")
-  assert.equal(result.log, "appended")
+  assert.equal(result.kind, "knowledge")
+  assert.equal(result.summary, "A new concept.")
+  assert.equal(result.log, "recorded")
+  assert.ok(result.logEntry?.startsWith("log/"))
   const page = read(dir, "concepts/new.md")
-  assert.match(page, /^---\ntitle: "?New page"?\ntags: \[wiki, test\]/m)
+  assert.match(page, /^---\ntitle: "?New page"?\nkind: knowledge\nsummary: "A new concept\."\ntags: \[wiki, test\]/m)
   assert.match(page, /sourceRefs: \["workspace:src\/new.ts"\]/)
   assert.match(page, /lastReviewed: 2026-12-07/)
   assert.match(page, /^# New page/m)
-  assert.match(read(dir, "index.md"), /\[\[wiki\/concepts\/new\]\] - A new concept\./)
-  assert.match(read(dir, "log.md"), /## \[2026-12-07\] ingest \| New page/)
+  assert.equal(read(dir, "index.md"), beforeIndex)
+  assert.equal(read(dir, "log.md"), beforeLog)
+  assert.match(read(dir, result.logEntry!), /## \[2026-12-07\] ingest \| New page/)
+  assert.equal(readLogEntries(dir).at(-1)?.title, "New page")
 })
 
 test("updating a page preserves omitted metadata and the review date", () => {
@@ -119,6 +124,7 @@ test("expectedRev mismatch writes nothing", () => {
   )
   assert.equal(read(dir, "concepts/existing.md"), before)
   assert.equal(read(dir, "index.md"), beforeIndex)
+  assert.equal(readLogEntries(dir).length, 0)
 })
 
 test("expectedRev accepts the current revision", () => {
@@ -141,6 +147,7 @@ test("dryRun validates without writing", () => {
   assert.equal(result.dryRun, true)
   assert.equal(result.action, "created")
   assert.equal(read(dir, "index.md"), before)
+  assert.equal(readLogEntries(dir).length, 0)
   assert.throws(() => read(dir, "concepts/dry.md"))
 })
 
@@ -252,82 +259,6 @@ test("append mode keeps existing content", () => {
   assert.match(page, /## Added/)
 })
 
-test("updateIndexContent inserts under the matching directory heading and updates existing lines", () => {
-  const index = "# Wiki\n\n## Concepts\n\n- [[wiki/concepts/a]] - A.\n\n## Entities\n\n- [[wiki/entities/b]] - B.\n"
-  const inserted = updateIndexContent(index, { page: "concepts/c", summary: "C." })
-  assert.equal(inserted.action, "inserted")
-  assert.match(inserted.content, /- \[\[wiki\/concepts\/a\]\] - A\.\n- \[\[wiki\/concepts\/c\]\] - C\./)
-
-  const updated = updateIndexContent(inserted.content, { page: "concepts/a", summary: "A2." })
-  assert.equal(updated.action, "updated")
-  assert.match(updated.content, /- \[\[wiki\/concepts\/a\]\] - A2\./)
-
-  const emDash = updateIndexContent("- [[wiki/concepts/a]] — Old summary.\n", { page: "concepts/a", summary: "New." })
-  assert.equal(emDash.action, "updated")
-  assert.match(emDash.content, /- \[\[wiki\/concepts\/a\]\] - New\./)
-})
-
-test("updateIndexContent collapses duplicate catalog entries for the same page", () => {
-  const index = [
-    "# Wiki",
-    "",
-    "## Concepts",
-    "",
-    "- [[wiki/concepts/a]] - Old summary.",
-    "- [[wiki/concepts/b]] - B.",
-    "- [[wiki/concepts/a]] - Stale twin.",
-    "",
-  ].join("\n")
-  const updated = updateIndexContent(index, { page: "concepts/a", summary: "New." })
-  assert.equal(updated.action, "updated")
-  assert.equal(updated.collapsed, 1)
-  assert.equal(updated.content.match(/\[\[wiki\/concepts\/a\]\]/g)?.length, 1)
-  assert.match(updated.content, /- \[\[wiki\/concepts\/a\]\] - New\.\n- \[\[wiki\/concepts\/b\]\] - B\.\n/)
-  assert.doesNotMatch(updated.content, /Stale twin/)
-
-  // The canonical line already matches, but the duplicate still needs removal.
-  const sameSummary = updateIndexContent(updated.content, { page: "concepts/a", summary: "New." })
-  assert.equal(sameSummary.action, "unchanged")
-  assert.equal(sameSummary.collapsed, 0)
-
-  const twin = "- [[wiki/concepts/a]] - New.\n- [[wiki/concepts/a]] - New.\n"
-  const collapsedSame = updateIndexContent(twin, { page: "concepts/a", summary: "New." })
-  assert.equal(collapsedSame.action, "updated")
-  assert.equal(collapsedSame.collapsed, 1)
-  assert.equal(collapsedSame.content, "- [[wiki/concepts/a]] - New.\n")
-})
-
-test("updateIndexContent matches wrapped markdown catalog entries and collapses duplicates", () => {
-  const index = [
-    "# Wiki",
-    "",
-    "## Entities",
-    "",
-    "- [Guidance Search](entities/guidance-search.md) — search entry",
-    "  points while navigating, Places `locationBias`, no-surprise mic",
-    "  policy, along-route quick chips.",
-    "- [Other](entities/other.md) - Other page.",
-    "- [[entities/guidance-search]] - Inserted duplicate.",
-    "",
-  ].join("\n")
-
-  const updated = updateIndexContent(index, { page: "entities/guidance-search", summary: "New summary." })
-  assert.equal(updated.action, "updated")
-  assert.equal(updated.collapsed, 1)
-  assert.equal(updated.content.match(/guidance-search/g)?.length, 1)
-  assert.match(updated.content, /- \[\[entities\/guidance-search\]\] - New summary\./)
-  assert.doesNotMatch(updated.content, /points while navigating|Inserted duplicate/)
-  assert.match(updated.content, /- \[Other\]\(entities\/other\.md\) - Other page\./)
-
-  const single = updateIndexContent(
-    "- [Voice Chat](concepts/voice-chat-guidance-flow.md) - hands-free\n  details here.\n",
-    { page: "concepts/voice-chat-guidance-flow", summary: "Fresh." },
-  )
-  assert.equal(single.action, "updated")
-  assert.equal(single.collapsed, 0)
-  assert.equal(single.content, "- [[concepts/voice-chat-guidance-flow]] - Fresh.\n")
-})
-
 test("linkFrom adds a backlink under ## Related and preserves frontmatter", () => {
   const dir = makeWiki()
   const before = read(dir, "concepts/existing.md")
@@ -423,7 +354,7 @@ test("linkFrom validates target pages atomically and dryRun writes nothing", () 
   assert.throws(() => read(dir, "concepts/new.md"))
 })
 
-test("writeWikiPage warns when it collapses a duplicate index entry", () => {
+test("writeWikiPage leaves legacy duplicate index entries untouched and warns about nothing", () => {
   const dir = makeWiki()
   const indexPath = path.join(dir, "index.md")
   writeFileSync(
@@ -431,6 +362,7 @@ test("writeWikiPage warns when it collapses a duplicate index entry", () => {
     `${read(dir, "index.md")}- [[wiki/concepts/existing]] - A stale duplicate.\n`,
     "utf8",
   )
+  const before = read(dir, "index.md")
   const result = writeWikiPage({
     wikiDir: dir,
     page: "concepts/existing",
@@ -438,23 +370,32 @@ test("writeWikiPage warns when it collapses a duplicate index entry", () => {
     summary: "Existing page.",
     today: "2026-12-07",
   })
-  assert.ok(result.warnings.some((warning) => /Collapsed 1 duplicate index\.md entry/.test(warning)))
-  assert.equal(result.warningKinds.duplicateIndexEntries, 1)
-  const index = read(dir, "index.md")
-  assert.equal(index.match(/\[\[wiki\/concepts\/existing\]\]/g)?.length, 1)
-  assert.doesNotMatch(index, /stale duplicate/i)
+  assert.equal(result.warningKinds.duplicateIndexEntries, undefined)
+  assert.equal(read(dir, "index.md"), before)
+  assert.equal(before.match(/\[\[wiki\/concepts\/existing\]\]/g)?.length, 2)
 })
 
-test("appendLogContent appends one heading and its bullets", () => {
-  const output = appendLogContent("# Wiki log\n", {
+test("renderLogEntry and createLogEntryFile produce one immutable heading with bullets", () => {
+  const output = renderLogEntry({
     date: "2026-12-07",
     op: "fix",
     title: "A fix",
     details: ["First.", "Second."],
   })
-  assert.match(output, /## \[2026-12-07\] fix \| A fix/)
+  assert.match(output, /^## \[2026-12-07\] fix \| A fix\n/)
   assert.match(output, /- First\./)
   assert.match(output, /- Second\./)
+
+  const dir = makeWiki()
+  const file = createLogEntryFile(dir, {
+    date: "2026-12-07",
+    op: "fix",
+    title: "A fix",
+    details: ["First."],
+    at: new Date("2026-12-07T10:11:12.000Z"),
+  })
+  assert.match(file.relativePath, /^log\/2026-12-07T10-11-12-000Z-fix-a-fix-[a-z0-9]+\.md$/)
+  assert.equal(file.path, path.join(dir, ...file.relativePath.split("/")))
 })
 
 test("written pages parse with the expected frontmatter and no encoding damage", () => {

@@ -26,10 +26,10 @@ import {
 import { searchTool, WIKI_SEARCH_TOOL } from "./tools/search.js"
 import { contextTool, WIKI_CONTEXT_TOOL } from "./tools/context.js"
 import { helpTool, WIKI_HELP_TOOL } from "./tools/help.js"
-import { ingestTool, logTool, WIKI_INGEST_TOOL, WIKI_LOG_TOOL } from "./tools/write.js"
+import { deleteTool, ingestTool, logTool, WIKI_DELETE_TOOL, WIKI_INGEST_TOOL, WIKI_LOG_TOOL } from "./tools/write.js"
 
 export type { WikiToolsConfig } from "./tools/common.js"
-export { WIKI_SEARCH_TOOL, WIKI_CONTEXT_TOOL, WIKI_HELP_TOOL, WIKI_INGEST_TOOL, WIKI_LOG_TOOL }
+export { WIKI_SEARCH_TOOL, WIKI_CONTEXT_TOOL, WIKI_HELP_TOOL, WIKI_INGEST_TOOL, WIKI_DELETE_TOOL, WIKI_LOG_TOOL }
 
 export const WIKI_STATUS_TOOL = "wiki_status"
 export const WIKI_GRAPH_TOOL = "wiki_graph"
@@ -56,7 +56,7 @@ function statusTool(config: WikiToolsConfig): ToolInfo {
   return {
     name: WIKI_STATUS_TOOL,
     description:
-      `Structural status of the project wiki at \`${config.displayDir}\`: page and directory counts, index/log presence, latest log entry, page health, graph health (orphans, dangling links, index coverage, frontmatter), the coverage backlog recorded by \`wiki_context\`, optional frontmatter aging, and the canonical checkout's page count plus drift when running in a worktree. ` +
+      `Structural status of the project wiki at \`${config.displayDir}\`: page and directory counts, records by kind (knowledge, skill, instruction), derived catalog, immutable log entries, page health, graph health (orphans, dangling links, catalog coverage, frontmatter), the coverage backlog recorded by \`wiki_context\`, optional frontmatter aging, and the canonical checkout's page count plus drift when running in a worktree. ` +
       "Fast and git-free; use `wiki_lint` for staleness, hot uncovered files, and page-health details.",
     input: {
       type: "object",
@@ -129,6 +129,7 @@ function statusTool(config: WikiToolsConfig): ToolInfo {
           ...(unresolvedRoots.length > 0 ? { unresolvedRoots } : {}),
           pages: report.pageCount,
           contentPages: report.contentPages,
+          recordKinds: report.recordKinds,
           truncated: report.truncated,
           ...(graphTrace
             ? { graphCached: graphTrace.cached, graphMs: graphTrace.durationMs }
@@ -311,7 +312,7 @@ function graphTool(config: WikiToolsConfig): ToolInfo {
           .map(([directory, count]) => `${directory}/${count}`)
           .join(", ")}`,
         `Links: outbound ${[...graph.pages.values()].reduce((sum, node) => sum + node.outbound.length, 0)} | inbound-median degree ${median} | most linked: ${hub ? `\`${hub.id}\` (${hub.inbound.length}x)` : "-"}`,
-        `Health: orphans ${graph.orphans.length} | dangling ${graph.dangling.length} | uncataloged ${graph.uncataloged.length} | duplicate index ${graph.duplicateCatalogEntries.length} | missing frontmatter ${graph.pagesMissingFrontmatter.length}`,
+        `Health: orphans ${graph.orphans.length} | dangling ${graph.dangling.length} | uncataloged ${graph.uncataloged.length} | missing frontmatter ${graph.pagesMissingFrontmatter.length}`,
         graph.orphans.length > 0
           ? `Orphans: ${graph.orphans
               .slice(0, 15)
@@ -337,7 +338,6 @@ function graphTool(config: WikiToolsConfig): ToolInfo {
           orphans: graph.orphans.length,
           dangling: graph.dangling.length,
           uncataloged: graph.uncataloged.length,
-          duplicateIndexEntries: graph.duplicateCatalogEntries.length,
         },
       }
     },
@@ -349,8 +349,8 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
   return {
     name: WIKI_LINT_TOOL,
     description:
-      `Deterministic health report for the wiki at \`${config.displayDir}\`: stale pages (git-verified sourceRefs newer than lastReviewed), unverified refs when git cannot answer, dead sourceRefs, unresolved roots, non-portable absolute refs, page health (oversized or heading-heavy pages), hot uncovered files from git churn, orphans, dangling links, frontmatter, and index coverage. ` +
-      "`sourceRefs` use portable `root:path` names (`workspace`, `canonical`, or a sibling package). One bounded `git log` walk per repository; refs outside git are compared by mtime, and AGENTS.md/README.md/LICENSE churn is reported as low-signal. Use `page` or `dir` to focus the ref checks. Run this first for lint requests, fix findings, and append them to `log.md`.",
+      `Deterministic health report for the wiki at \`${config.displayDir}\`: stale records (git-verified sourceRefs newer than lastReviewed), unverified refs when git cannot answer, dead sourceRefs, unresolved roots, non-portable absolute refs, page health (oversized or heading-heavy records), hot uncovered files from git churn, orphans, dangling links, frontmatter, and catalog coverage. ` +
+      "`sourceRefs` use portable `root:path` names (`workspace`, `canonical`, or a sibling package). One bounded `git log` walk per repository; refs outside git are compared by mtime, and AGENTS.md/README.md/LICENSE churn is reported as low-signal. Use `page` or `dir` to focus the ref checks. Run this first for lint requests, fix findings, and record a summary with `wiki_log`.",
     input: {
       type: "object",
       properties: {
@@ -446,6 +446,7 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
         tool: WIKI_LINT_TOOL,
         pages: report.pageCount,
         findings: report.findingCount,
+        recordKinds: report.recordKinds,
         stale: report.staleness.pages.filter((page) => page.state === "stale").length,
         deadRefs: report.staleness.pages.filter((page) => page.state === "missing-refs").length,
         unresolved: report.staleness.pages.filter(
@@ -462,7 +463,6 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
         orphans: report.orphans.length,
         dangling: report.dangling.length,
         uncataloged: report.uncataloged.length,
-        duplicateIndexEntries: report.duplicateCatalogEntries.length,
         refs: refs.length,
         refsByMtime: refs.filter((ref) => ref.datedBy === "mtime").length,
         missingRefs: refs.filter((ref) => ref.state === "missing").length,
@@ -492,7 +492,6 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
         for (const id of report.emptyRefs) ids.add(id)
         for (const id of report.orphans) ids.add(id)
         for (const id of report.uncataloged) ids.add(id)
-        for (const id of report.duplicateCatalogEntries) ids.add(id)
         for (const id of report.pagesMissingFrontmatter) ids.add(id)
         for (const issue of report.frontmatterIssues) ids.add(issue.id)
         for (const dangling of report.dangling) ids.add(dangling.fromId)
@@ -540,7 +539,9 @@ export function createWikiTools(config: WikiToolsConfig): ToolInfo[] {
     logTool(config),
     helpTool(config),
   ]
-  if ((config.writes ?? "auto") !== "off" && (config.role ?? "isolated") !== "reader") tools.push(ingestTool(config))
+  if ((config.writes ?? "auto") !== "off" && (config.role ?? "isolated") !== "reader") {
+    tools.push(ingestTool(config), deleteTool(config))
+  }
   return tools.map((tool) => withDebug(config, {
     ...tool,
     options: { codemode: false, ...tool.options },

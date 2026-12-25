@@ -9,6 +9,7 @@ import type { WikiGraph } from "./graph.js"
 import { searchWiki, type WikiSearchHit } from "./search.js"
 import type { GitWalkCache } from "./git.js"
 import { computeStaleness } from "./staleness.js"
+import type { WikiRecordKind } from "./records.js"
 import type { SourceResolver } from "./source-refs.js"
 import { compareWikiContent, type WikiContentComparison } from "./sync.js"
 
@@ -21,6 +22,8 @@ export interface WikiBriefInput {
   query?: string
   paths?: string[]
   tags?: string[]
+  /** Restrict hits to one typed record kind. */
+  kind?: WikiRecordKind
   budgetTokens?: number
   limit?: number
   freshness?: "none" | "top"
@@ -209,7 +212,7 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
 
   const search = searchWiki(
     input.graph,
-    { query, paths, tags, limit: Math.max(limit * 2, 8) },
+    { query, paths, tags, ...(input.kind ? { kind: input.kind } : {}), limit: Math.max(limit * 2, 8) },
     { resolver: input.resolver, workspace: input.workspace },
   )
   const initialHits = search.hits.slice(0, limit)
@@ -296,6 +299,7 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
     const reviewed = `${hit.lastReviewed ?? "unknown"}${age !== undefined ? ` (${age}d ago)` : ""}${state ? ` | ${state}` : ""}`
     const lines = [
       `### [[${hit.page}]] - ${hit.title}`,
+      `kind: ${hit.kind}`,
       `why: ${hit.why.join("; ")}`,
       `reviewed: ${reviewed}`,
     ]

@@ -123,7 +123,7 @@ test("page parsing ignores frontmatter links and accepts anchored index links", 
   assert.deepEqual(parsed.mdPageLinks, ["entities/a.md"])
 })
 
-test("graph resolves links, orphans, dangling targets, and index coverage", (t) => {
+test("graph resolves links, orphans, dangling targets, and catalog coverage", (t) => {
   const root = fixture({
     "index.md": page("Index", [], "2026-11-01", [
       "[[entities/a]]",
@@ -149,11 +149,8 @@ test("graph resolves links, orphans, dangling targets, and index coverage", (t) 
   assert.deepEqual(graph.pages.get("entities/b")?.inbound, ["entities/a"])
   assert.ok(graph.orphans.includes("concepts/nofrontmatter"))
   assert.ok(!graph.orphans.includes("index"))
-  assert.equal(graph.dangling.length, 1)
-  assert.equal(graph.dangling[0]?.raw, "missing-page")
-  // log.md is append-only history; its unresolved links are not findings.
-  assert.ok(!graph.dangling.some((entry) => entry.fromId === "log"))
-  assert.equal(graph.indexEntriesMissingFile.length, 1)
+  // Legacy index.md/log.md links are bookkeeping, never dangling findings.
+  assert.equal(graph.dangling.length, 0)
   assert.deepEqual(graph.uncataloged, ["concepts/nofrontmatter"])
   assert.deepEqual(graph.pagesMissingFrontmatter, ["concepts/nofrontmatter"])
 
@@ -172,7 +169,7 @@ test("graph resolves links, orphans, dangling targets, and index coverage", (t) 
   assert.equal(exact.pageCount, 6)
 })
 
-test("graph catalogs standard markdown links in index.md", (t) => {
+test("graph uses standard markdown links in legacy index.md as fallback catalog", (t) => {
   const root = fixture({
     "index.md": "# Index\n\n- [A](entities/a.md#usage)\n- [gone](entities/gone.md)\n",
     "entities/a.md": "# A\n\nplain",
@@ -182,10 +179,12 @@ test("graph catalogs standard markdown links in index.md", (t) => {
   const graph = buildWikiGraph(root, { maxPages: 50 })
   assert.ok(graph.pages.get("entities/a")?.cataloged)
   assert.equal(graph.uncataloged.length, 0)
-  assert.equal(graph.indexEntriesMissingFile.length, 1)
+  // A stale legacy entry is not a health finding in 0.4.
+  assert.equal(graph.dangling.length, 0)
+  assert.equal("indexEntriesMissingFile" in graph, false)
 })
 
-test("graph reports duplicate index catalog entries", (t) => {
+test("legacy duplicate index entries are ignored and produce no findings", async (t) => {
   const root = fixture({
     "index.md": page("Index", [], "2026-11-01", [
       "[[entities/a]]",
@@ -201,22 +200,15 @@ test("graph reports duplicate index catalog entries", (t) => {
   t.after(() => rmSync(root, { recursive: true, force: true }))
 
   const graph = buildWikiGraph(root, { maxPages: 50 })
-  assert.deepEqual(graph.duplicateCatalogEntries, ["entities/a", "entities/b"])
   assert.equal(graph.uncataloged.length, 0)
-})
-
-test("lint reports duplicate index catalog entries as a finding", async (t) => {
-  const root = fixture({
-    "index.md": page("Index", [], "2026-11-01", ["[[entities/a]]", "[[entities/a]] - twin"]),
-    "entities/a.md": page("A", [], "2026-11-01", []),
-  })
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  assert.equal(graph.dangling.length, 0)
+  assert.ok(graph.pages.get("entities/a")?.cataloged)
+  assert.equal("duplicateCatalogEntries" in graph, false)
 
   const report = await lintWiki(root, root, { maxPages: 50 })
-  assert.deepEqual(report.duplicateCatalogEntries, ["entities/a"])
-  assert.ok(report.findingCount >= 1)
-  assert.match(formatLintReport(report), /Duplicate index entries.*: 1/)
-  assert.match(formatLintReport(report), /`entities\/a`/)
+  assert.equal("duplicateCatalogEntries" in report, false)
+  assert.equal("indexEntriesMissingFile" in report, false)
+  assert.doesNotMatch(formatLintReport(report), /Duplicate index entries/)
 })
 
 test("status reports layout, latest log entry, and missing wikis", (t) => {
@@ -391,7 +383,7 @@ test("prompt and command text use the configured directory and role", () => {
     tools: true,
     role: "isolated",
   })
-  assert.match(review, /Review the wiki page `entities\/system`/)
+  assert.match(review, /Review the wiki record `entities\/system`/)
   assert.match(review, /lastReviewed/)
   assert.match(review, /commit changes in the worktree/)
 
@@ -908,11 +900,14 @@ test("write tools are registered for writers and omitted for readers or writes o
   const reader = createWikiTools({ ...base, role: "reader", writes: "auto" }).map((tool) => tool.name)
   const off = createWikiTools({ ...base, role: "writer", writes: "off" }).map((tool) => tool.name)
 
-  assert.equal(writer.length, 8)
+  assert.equal(writer.length, 9)
   assert.ok(writer.includes("wiki_ingest"))
+  assert.ok(writer.includes("wiki_delete"))
   assert.equal(reader.length, 7)
   assert.equal(reader.includes("wiki_ingest"), false)
+  assert.equal(reader.includes("wiki_delete"), false)
   assert.equal(off.includes("wiki_ingest"), false)
+  assert.equal(off.includes("wiki_delete"), false)
   assert.ok(off.includes("wiki_search"))
 })
 

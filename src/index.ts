@@ -47,6 +47,24 @@ export { PLUGIN_VERSION } from "./version.js"
 export { createWikiTools, WIKI_GRAPH_TOOL, WIKI_LINT_TOOL, WIKI_STATUS_TOOL } from "./wiki-tools.js"
 export { buildWikiDigest } from "./wiki/digest.js"
 export { buildWikiBrief } from "./wiki/brief.js"
+export {
+  createLogEntryFile,
+  latestLogHeading,
+  readLogEntries,
+  type WikiLogEntry,
+} from "./wiki/log.js"
+export {
+  DEFAULT_RECORD_KIND,
+  normalizeRecordKind,
+  WIKI_RECORD_KINDS,
+  type WikiRecordKind,
+} from "./wiki/records.js"
+export {
+  deleteWikiPage,
+  writeWikiPage,
+  type WikiDeleteResult,
+  type WikiWriteResult,
+} from "./wiki/write.js"
 export { analyzePageHealth, PAGE_H2_WARN_COUNT, PAGE_SIZE_WARN_BYTES } from "./wiki/page-health.js"
 export {
   buildWikiGraph,
@@ -348,7 +366,7 @@ export default Plugin.define({
                 try {
                   if (!event || typeof event.sessionID !== "string") return
                   if (event.status !== "completed") return
-                  if (event.tool === "wiki_ingest") {
+                  if (event.tool === "wiki_ingest" || event.tool === "wiki_delete") {
                     const result = event.result as { metadata?: { dryRun?: unknown } } | undefined
                     if (result?.metadata?.dryRun === true) return
                     pending.delete(event.sessionID)
@@ -377,9 +395,11 @@ export default Plugin.define({
                 await ctx.session.synthetic({
                   sessionID: event.sessionID,
                   text:
-                    "You changed files in this session. If you learned a durable finding " +
-                    "(a decision, invariant, gotcha, or runbook), capture it with `wiki_ingest` " +
-                    "using portable `sourceRefs`; otherwise ignore this reminder.",
+                    "You changed files in this session. If you learned something teammates should reuse, " +
+                    "share it with `wiki_ingest`: choose `kind` knowledge (facts/decisions/gotchas), skill " +
+                    "(runbooks/procedures), or instruction (rules/constraints), with a `summary` and portable " +
+                    "`sourceRefs`; update obsolete records with `wiki_ingest` or remove them with `wiki_delete`. " +
+                    "Otherwise ignore this reminder.",
                   description: "wiki capture reminder",
                 })
                 logger.debug("capture nudge", { sessionID: event.sessionID })
@@ -408,7 +428,7 @@ export default Plugin.define({
           editor.add({
             name: "wiki",
             description:
-              "Show wiki status, lint or review the project wiki, sync a worktree wiki with canonical, or seed it from existing project sources",
+              "Show wiki status, lint or review typed records, sync a worktree wiki with canonical, or seed it from existing project sources",
             async execute(input: CommandInvocation) {
               const startedAt = Date.now()
               const action = parseWikiAction(input.prompt.text)

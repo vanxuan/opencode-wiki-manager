@@ -1,9 +1,10 @@
 /**
  * Validated, revision-aware wiki writes.
  *
- * The markdown page, catalog index, and timeline are three files that must stay
- * consistent. `writeWikiPage` builds all changes first, then writes them as one
- * ordered batch so a validation or conflict error leaves the wiki untouched.
+ * Every record is one self-contained markdown file. 0.4 deliberately stops
+ * rewriting shared `index.md` and `log.md`: the catalog is derived from record
+ * frontmatter at read time, and history is written as one immutable file per
+ * entry under `log/`, so parallel branches merge cleanly.
  */
 import { createHash, randomUUID } from "node:crypto"
 import {
@@ -20,6 +21,14 @@ import * as path from "node:path"
 import { normalizePageId, pageSummary, type ParsedFrontmatter, parseWikiLinks, parseWikiPage, wikiBody } from "./page-parse.js"
 import { analyzePageHealth, formatByteSize, PAGE_H2_WARN_COUNT, PAGE_SIZE_WARN_BYTES } from "./page-health.js"
 import { parseSourceRef, suggestSourceRef, type SourceResolver } from "./source-refs.js"
+import { buildWikiGraph } from "./graph.js"
+import { createLogEntryFile, type WikiLogEntryFile } from "./log.js"
+import {
+  normalizeRecordKind,
+  recordKindOf,
+  WIKI_RECORD_KINDS,
+  type WikiRecordKind,
+} from "./records.js"
 
 export type WikiWriteErrorCode =
   | "invalid-page"
@@ -51,7 +60,8 @@ export interface WikiLogInput {
 export interface WikiWriteInput {
   wikiDir: string
   page: string
-  mode?: "upsert" | "create" | "replace" | "append"
+  mode?: "upsert" | "create" | "replace" | "append" | "update"
+  kind?: string
   title?: string
   summary?: string
   tags?: string[]
@@ -75,6 +85,15 @@ export interface WikiWriteInput {
   today?: string
 }
 
+export interface WikiDeleteInput {
+  wikiDir: string
+  page: string
+  expectedRev?: string
+  dryRun?: boolean
+  log?: false | WikiLogInput
+  today?: string
+}
+
 export interface WikiSuggestedLink {
   page: string
   title: string
@@ -93,8 +112,11 @@ export interface WikiWriteResult {
   rev: string
   previousRev?: string
   bytes: number
-  index: "inserted" | "updated" | "unchanged"
-  log: "appended" | "skipped"
+  kind: WikiRecordKind
+  summary: string
+  log: "recorded" | "skipped"
+  /** Relative path of the immutable log entry file when one was recorded. */
+  logEntry?: string
   warnings: string[]
   /** Bounded warning counts by category for tool logs. */
   warningKinds: Record<string, number>
@@ -102,6 +124,21 @@ export interface WikiWriteResult {
   suggestedLinks: WikiSuggestedLink[]
   /** Requested `linkFrom` pages and whether a backlink was added or already existed. */
   backlinks: WikiBacklink[]
+  dryRun: boolean
+}
+
+export interface WikiDeleteResult {
+  action: "deleted" | "would-delete"
+  page: string
+  path: string
+  rev: string
+  bytes: number
+  kind: WikiRecordKind
+  log: "recorded" | "skipped"
+  logEntry?: string
+  inboundLinks: string[]
+  warnings: string[]
+  warningKinds: Record<string, number>
   dryRun: boolean
 }
 
@@ -172,6 +209,8 @@ function yamlList(values: string[]): string {
 
 function renderFrontmatter(
   title: string,
+  kind: WikiRecordKind,
+  summary: string,
   tags: string[],
   sourceRefs: string[],
   lastReviewed: string,
@@ -179,6 +218,8 @@ function renderFrontmatter(
   return [
     "---",
     `title: ${yamlValue(title)}`,
+    `kind: ${kind}`,
+    `summary: ${yamlValue(summary)}`,
     `tags: ${yamlList(tags)}`,
     `sourceRefs: ${yamlList(sourceRefs)}`,
     `lastReviewed: ${lastReviewed}`,
@@ -195,16 +236,25 @@ function cleanSummary(value: string): string {
   return value.replace(/\s+/g, " ").trim().slice(0, 240)
 }
 
-/** Build the complete page markdown, including the four-key frontmatter. */
+/** Build the complete record markdown, including the protocol frontmatter. */
 export function renderWikiPage(input: {
   title: string
+  kind: WikiRecordKind
+  summary: string
   tags: string[]
   sourceRefs: string[]
   lastReviewed: string
   body: string
 }): string {
   const body = `${ensureH1(input.body.replace(/\r\n/g, "\n").trim(), input.title)}\n`
-  return `${renderFrontmatter(input.title, input.tags, input.sourceRefs, input.lastReviewed)}${body}`
+  return `${renderFrontmatter(
+    input.title,
+    input.kind,
+    input.summary,
+    input.tags,
+    input.sourceRefs,
+    input.lastReviewed,
+  )}${body}`
 }
 
 /** SHA-1 revision of full page content; enough for conflict detection. */
@@ -212,115 +262,18 @@ export function pageRevision(content: string): string {
   return createHash("sha1").update(content).digest("hex").slice(0, 12)
 }
 
-function indexHeading(id: string): string {
-  const top = id.split("/")[0] === id ? "Pages" : id.split("/")[0]!
-  return top.charAt(0).toUpperCase() + top.slice(1)
-}
-
-/**
- * Insert or update one catalog line. Pure so the write path can be tested
- * without touching the filesystem.
- */
-export function updateIndexContent(
-  content: string,
-  entry: { page: string; summary: string },
-): { content: string; action: "inserted" | "updated" | "unchanged"; collapsed: number } {
-  const lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")
-  const prefix = content.includes("[[wiki/") ? "wiki/" : ""
-  const link = `[[${prefix}${entry.page}]]`
-  const next = `- ${link} - ${cleanSummary(entry.summary)}`
-  const wikilinkMatcher = /^\s*[-*]\s+\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\](?:\s+[-–—:]\s*(.*))?\s*$/
-  const markdownMatcher = /^\s*[-*]\s+\[[^\]]*\]\((?!https?:|mailto:|#)([^)\s#]+?\.(?:md|markdown))(?:#[^)\s]*)?(?:\s+["'][^"']*["'])?\)(?:\s+[-–—:]\s*(.*))?\s*$/
-  const lineMatchesPage = (line: string): boolean => {
-    const wiki = wikilinkMatcher.exec(line)
-    if (wiki && normalizePageId(wiki[1]!) === entry.page) return true
-    const markdown = markdownMatcher.exec(line)
-    return markdown !== null && normalizePageId(markdown[1]!) === entry.page
-  }
-
-  // Older indexes use standard `[Title](page.md)` entries whose summaries wrap
-  // over indented continuation lines. Match the whole block so a rewrite does
-  // not leave stale continuation text behind or insert a duplicate line.
-  const blocks: { start: number; end: number }[] = []
-  for (let index = 0; index < lines.length; index += 1) {
-    if (!lineMatchesPage(lines[index]!)) continue
-    let end = index + 1
-    while (end < lines.length && /^\s+\S/.test(lines[end]!)) end += 1
-    blocks.push({ start: index, end })
-    index = end - 1
-  }
-  if (blocks.length > 0) {
-    // Git merges can leave the same catalog line twice. Update the first and
-    // drop the later copies so a write self-heals the duplicate instead of
-    // leaving a stale twin behind.
-    const first = blocks[0]!
-    const collapsed = blocks.length - 1
-    if (collapsed === 0 && first.end === first.start + 1 && lines[first.start] === next) {
-      return { content, action: "unchanged", collapsed: 0 }
-    }
-    const result: string[] = []
-    let cursor = 0
-    for (const [index, block] of blocks.entries()) {
-      result.push(...lines.slice(cursor, block.start))
-      if (index === 0) result.push(next)
-      cursor = block.end
-    }
-    result.push(...lines.slice(cursor))
-    return {
-      content: `${result.join("\n").replace(/\n+$/, "")}\n`,
-      action: "updated",
-      collapsed,
-    }
-  }
-
-  const heading = `## ${indexHeading(entry.page)}`
-  let headingAt = lines.findIndex((line) => line.trim() === heading)
-  if (headingAt < 0) {
-    const trimmed = lines.join("\n").trimEnd()
-    const block = `\n\n${heading}\n\n${next}`
-    return { content: `${trimmed}${block}\n`, action: "inserted", collapsed: 0 }
-  }
-
-  let nextHeading = headingAt + 1
-  while (nextHeading < lines.length && !/^##\s+/.test(lines[nextHeading]!)) nextHeading += 1
-  let insertAt = nextHeading
-  while (insertAt > headingAt + 1 && lines[insertAt - 1]!.trim().length === 0) insertAt -= 1
-  lines.splice(insertAt, 0, next)
-  if (insertAt === nextHeading && nextHeading < lines.length) lines.splice(insertAt + 1, 0, "")
-  return { content: `${lines.join("\n").replace(/\n+$/, "")}\n`, action: "inserted", collapsed: 0 }
-}
-
-/** Append one timeline entry. Pure and idempotent at the file-format level. */
-export function appendLogContent(
-  content: string,
-  entry: { date: string; op: string; title: string; details?: string[] },
-): string {
-  const base = content.trim().length > 0
-    ? content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n+$/, "")
-    : "# Wiki log"
-  const details = (entry.details ?? [])
-    .map((detail) => detail.replace(/\s+/g, " ").trim())
-    .filter(Boolean)
-    .map((detail) => `- ${detail}`)
-  const block = [
-    "",
-    `## [${entry.date}] ${entry.op} | ${entry.title.replace(/\s+/g, " ").trim()}`,
-    ...details,
-  ].join("\n")
-  return `${base}\n${block}\n`
-}
-
 /**
  * Warning categories kept in result.warningKinds. Every warning added by
- * writeWikiPage (or the ingest tool's orphan check) increments exactly one
- * category, so the kind counts sum to result.warnings.length.
+ * writeWikiPage/deleteWikiPage (or the ingest tool's orphan check) increments
+ * exactly one category, so the kind counts sum to result.warnings.length.
  */
 export type WikiWarningKind =
   | "missingRefs"
   | "unresolvedRoots"
   | "danglingLinks"
   | "duplicateAppend"
-  | "duplicateIndexEntries"
+  | "danglingInbound"
+  | "logWriteFailed"
   | "orphan"
   | "oversizedPage"
   | "tooManyHeadings"
@@ -689,7 +642,7 @@ function findSuggestedLinks(
     }
     for (const entry of entries) {
       const name = entry.name
-      if (name.startsWith(".") || name === "node_modules") continue
+      if (name.startsWith(".") || name === "node_modules" || name === "log") continue
       const full = path.join(dir, name)
       if (entry.isDirectory()) {
         visit(full)
@@ -748,18 +701,31 @@ function findSuggestedLinks(
     .map((entry) => entry.page)
 }
 
+function resolveKindInput(value: string | undefined, fallback: WikiRecordKind): WikiRecordKind {
+  if (value === undefined) return fallback
+  const normalized = normalizeRecordKind(value)
+  if (!normalized) {
+    throw new WikiWriteError(
+      "invalid-input",
+      `Invalid kind "${value}". Use one of: ${WIKI_RECORD_KINDS.join(", ")}.`,
+    )
+  }
+  return normalized
+}
+
 export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
   const id = validatePageId(input.page)
   const linkFrom = normalizeLinkFrom(input.linkFrom, id)
   const mode = input.mode ?? "upsert"
   const today = input.today && DATE.test(input.today) ? input.today : todayDefault()
   const warnings: string[] = []
+  const warningKinds: Record<string, number> = {}
   const existing = readExisting(input.wikiDir, id)
 
   if (mode === "create" && existing) {
     throw new WikiWriteError("exists", `Page "${id}" already exists.`)
   }
-  if ((mode === "replace" || mode === "append") && !existing) {
+  if ((mode === "replace" || mode === "append" || mode === "update") && !existing) {
     throw new WikiWriteError("not-found", `Page "${id}" does not exist.`)
   }
   if (input.expectedRev && existing && input.expectedRev !== existing.rev) {
@@ -773,9 +739,9 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
   const title = (input.title ?? existingFrontmatter?.title)?.trim()
   if (!title) throw new WikiWriteError("invalid-input", "A title is required when creating a page.")
 
+  const kind = resolveKindInput(input.kind, recordKindOf(existingFrontmatter?.kind))
   const tags = input.tags ?? existingFrontmatter?.tags ?? []
   const sourceRefs = input.sourceRefs ?? existingFrontmatter?.sourceRefs ?? []
-  const warningKinds: Record<string, number> = {}
   validateSourceRefs(sourceRefs, input.resolver, warnings, {
     strict: input.strictSourceRefs === true,
     kinds: warningKinds,
@@ -800,8 +766,17 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     }
   } else {
     const supplied = input.body ?? (existing ? wikiBody(existing.content) : undefined)
-    if (typeof supplied !== "string" || supplied.trim().length === 0) {
-      throw new WikiWriteError("invalid-input", "body is required when creating or replacing a page.")
+    const mustHaveBody = mode === "create" || !existing
+    if (
+      typeof supplied !== "string" ||
+      (supplied.trim().length === 0 && (mustHaveBody || input.body !== undefined))
+    ) {
+      throw new WikiWriteError(
+        "invalid-input",
+        mode === "create"
+          ? "body is required when creating a page."
+          : "body is required when replacing a page.",
+      )
     }
     body = supplied
   }
@@ -828,16 +803,35 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     warnings.push(`Append block already exists in "${id}"; page left unchanged.`)
     warningKinds.duplicateAppend = (warningKinds.duplicateAppend ?? 0) + 1
   }
+
+  // Summary lives in frontmatter so the catalog is derived from records and is
+  // never a shared mutable index.md. Omitted on a metadata-only update keeps
+  // the old summary; omitted with new body content derives it from the body.
+  const preserveExistingSummary =
+    existingFrontmatter?.summary !== undefined &&
+    (mode === "append" || ((mode === "upsert" || mode === "update" || mode === "replace") && input.body === undefined))
+  const candidateSummary =
+    input.summary ??
+    (preserveExistingSummary ? existingFrontmatter?.summary : undefined) ??
+    pageSummary(body) ??
+    existingFrontmatter?.summary ??
+    title
+  const summary = cleanSummary(candidateSummary)
+  if (summary.length === 0) throw new WikiWriteError("invalid-input", "A page summary is required.")
+  if (/\uFFFD/.test(summary) && !input.allowEncodingDamage) {
+    throw new WikiWriteError("encoding", "Summary contains U+FFFD replacement characters; fix the text before writing.")
+  }
+
   const rendered = mode === "append" && duplicateAppend
     ? existing!.content
-    : renderWikiPage({ title, tags, sourceRefs, lastReviewed: reviewed, body })
+    : renderWikiPage({ title, kind, summary, tags, sourceRefs, lastReviewed: reviewed, body })
   const rev = pageRevision(rendered)
-  const summary = cleanSummary(
-    input.summary
-      ?? pageSummary(rendered)
-      ?? title,
-  )
-  if (summary.length === 0) throw new WikiWriteError("invalid-input", "A page summary is required.")
+  const finalKind = mode === "append" && duplicateAppend
+    ? recordKindOf(existingFrontmatter?.kind)
+    : kind
+  const finalSummary = mode === "append" && duplicateAppend
+    ? existingFrontmatter?.summary ?? pageSummary(rendered) ?? title
+    : summary
 
   const action: WikiWriteResult["action"] = mode === "append"
     ? duplicateAppend ? "unchanged" : "appended"
@@ -851,7 +845,7 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     const health = analyzePageHealth(rendered)
     if (health.oversized) {
       warnings.push(
-        `Page "${id}" is over ${PAGE_SIZE_WARN_BYTES.toLocaleString("en-US")} bytes (${formatByteSize(health.bytes)}); split current state into focused pages and move history to log.md or a separate page.`,
+        `Page "${id}" is over ${PAGE_SIZE_WARN_BYTES.toLocaleString("en-US")} bytes (${formatByteSize(health.bytes)}); split current state into focused pages and record history with the log.`,
       )
       warningKinds.oversizedPage = (warningKinds.oversizedPage ?? 0) + 1
     }
@@ -863,29 +857,15 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     }
   }
 
-  const indexPath = path.join(path.resolve(input.wikiDir), "index.md")
-  const indexContent = existsSync(indexPath) ? readFileSync(indexPath, "utf-8") : "# Wiki index\n"
-  const index = updateIndexContent(indexContent, { page: id, summary })
-  if (index.collapsed > 0) {
-    warnings.push(
-      `Collapsed ${index.collapsed} duplicate index.md entr${index.collapsed === 1 ? "y" : "ies"} for "${id}".`,
-    )
-    warningKinds.duplicateIndexEntries = (warningKinds.duplicateIndexEntries ?? 0) + 1
-  }
-
-  const logEnabled = input.log !== false && action !== "unchanged"
-  const log = input.log === false ? undefined : input.log ?? {}
-  const logPath = path.join(path.resolve(input.wikiDir), "log.md")
-  const logContent = logEnabled
-    ? appendLogContent(
-        existsSync(logPath) ? readFileSync(logPath, "utf-8") : "",
-        {
-          date: today,
-          op: log?.op ?? (existing ? "update" : "ingest"),
-          title,
-          details: log?.details ?? [],
-        },
-      )
+  const logEnabled = input.log !== false && action !== "unchanged" && !(mode === "append" && duplicateAppend)
+  const logInput = input.log === false ? undefined : input.log ?? {}
+  const logFile: WikiLogEntryFile | undefined = logEnabled
+    ? createLogEntryFile(input.wikiDir, {
+        date: today,
+        op: logInput?.op ?? (existing ? "update" : "ingest"),
+        title,
+        details: logInput?.details ?? [],
+      })
     : undefined
 
   const suggestedLinks = findSuggestedLinks(input.wikiDir, id, title, tags, sourceRefs)
@@ -910,8 +890,10 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     rev,
     previousRev: existing?.rev,
     bytes: Buffer.byteLength(rendered, "utf-8"),
-    index: index.action,
-    log: mode === "append" && duplicateAppend ? "skipped" : logEnabled ? "appended" : "skipped",
+    kind: finalKind,
+    summary: finalSummary,
+    log: logFile ? "recorded" : "skipped",
+    ...(logFile ? { logEntry: logFile.relativePath } : {}),
     warnings,
     warningKinds,
     suggestedLinks,
@@ -921,18 +903,89 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
 
   if (input.dryRun) return result
 
-  // A duplicate append leaves every file as-is, including index.md and log.md.
+  // A duplicate append leaves every file as-is.
   if (mode === "append" && duplicateAppend) return result
 
   const changes: WikiFileChange[] = [
     { path: pagePath(input.wikiDir, id), content: rendered },
     ...backlinkChanges,
   ]
-  if (index.action !== "unchanged" || !existsSync(indexPath)) {
-    changes.push({ path: indexPath, content: index.content })
-  }
-  if (logContent !== undefined) changes.push({ path: logPath, content: logContent })
+  if (logFile) changes.push({ path: logFile.path, content: logFile.content })
   writeWikiChanges(input.wikiDir, changes)
 
+  return result
+}
+
+/** Delete one record by id. Links from other pages are reported, never rewritten. */
+export function deleteWikiPage(input: WikiDeleteInput): WikiDeleteResult {
+  const id = validatePageId(input.page)
+  const today = input.today && DATE.test(input.today) ? input.today : todayDefault()
+  const existing = readExisting(input.wikiDir, id)
+  if (!existing) throw new WikiWriteError("not-found", `Page "${id}" does not exist.`)
+  if (input.expectedRev && input.expectedRev !== existing.rev) {
+    throw new WikiWriteError(
+      "conflict",
+      `Revision conflict for "${id}": expected ${input.expectedRev}, current ${existing.rev}. Re-read the page and retry.`,
+    )
+  }
+
+  const warnings: string[] = []
+  const warningKinds: Record<string, number> = {}
+  let inboundLinks: string[] = []
+  try {
+    const graph = buildWikiGraph(input.wikiDir)
+    inboundLinks = (graph.pages.get(id)?.inbound ?? []).slice().sort()
+  } catch {
+    inboundLinks = []
+  }
+  if (inboundLinks.length > 0) {
+    warnings.push(
+      `Page "${id}" is linked from ${inboundLinks.length} page(s): ${inboundLinks.slice(0, 8).join(", ")}. Deleting it leaves dangling links.`,
+    )
+    warningKinds.danglingInbound = (warningKinds.danglingInbound ?? 0) + 1
+  }
+
+  const title = existing.parsed.frontmatter.title ?? existing.parsed.headingTitle ?? id
+  const kind = recordKindOf(existing.parsed.frontmatter.kind)
+  const logEnabled = input.log !== false
+  const logInput = input.log === false ? undefined : input.log ?? {}
+  const logFile: WikiLogEntryFile | undefined = logEnabled
+    ? createLogEntryFile(input.wikiDir, {
+        date: today,
+        op: logInput?.op ?? "delete",
+        title,
+        details: logInput?.details ?? [],
+      })
+    : undefined
+
+  const dryRun = input.dryRun === true
+  const result: WikiDeleteResult = {
+    action: dryRun ? "would-delete" : "deleted",
+    page: id,
+    path: existing.path,
+    rev: existing.rev,
+    bytes: Buffer.byteLength(existing.content, "utf-8"),
+    kind,
+    log: logFile ? "recorded" : "skipped",
+    ...(logFile ? { logEntry: logFile.relativePath } : {}),
+    inboundLinks,
+    warnings,
+    warningKinds,
+    dryRun,
+  }
+  if (dryRun) return result
+
+  ensureInside(input.wikiDir, existing.path)
+  unlinkSync(existing.path)
+  if (logFile) {
+    try {
+      writeWikiChanges(input.wikiDir, [{ path: logFile.path, content: logFile.content }])
+    } catch {
+      result.log = "skipped"
+      delete result.logEntry
+      warnings.push(`Log entry for deleting "${id}" could not be written.`)
+      warningKinds.logWriteFailed = (warningKinds.logWriteFailed ?? 0) + 1
+    }
+  }
   return result
 }

@@ -1,14 +1,16 @@
 /**
- * Builds the wiki link graph: pages, resolved links, backlinks, orphans,
- * dangling targets, and index coverage.
+ * Builds the wiki record graph: records, resolved links, backlinks, orphans,
+ * dangling targets, and catalog coverage.
  *
  * The graph is computed on demand from the markdown files, which are the single
  * source of truth. A process-local cache keyed by a (path, mtime, size)
  * fingerprint skips re-reading until something changes.
  *
- * `index.md` and `log.md` are bookkeeping: links from them do not count as
- * inbound evidence, and they are never orphans themselves. Index coverage is
- * reported separately as `uncataloged`.
+ * `index.md` and `log.md` are legacy bookkeeping: links from them do not count
+ * as inbound evidence, are never finding sources, and they are never orphans
+ * themselves. Catalog coverage is derived from record frontmatter, with legacy
+ * `index.md` as a read-only fallback; unlisted records are `uncataloged`.
+ * Immutable entry files under `log/` are skipped entirely.
  */
 import { readdirSync, readFileSync, statSync, type Dirent } from "node:fs"
 import * as path from "node:path"
@@ -20,6 +22,7 @@ import {
   type ParsedWikiPage,
   type WikiLink,
 } from "./page-parse.js"
+import { recordKindOf, type WikiRecordKind } from "./records.js"
 
 /** Bookkeeping pages: excluded from orphan analysis and inbound counting. */
 export const NON_CONTENT_PAGE_IDS: ReadonlySet<string> = new Set(["index", "log"])
@@ -32,6 +35,7 @@ const SKIP_DIRECTORIES: ReadonlySet<string> = new Set([
   "build",
   "coverage",
   "dist",
+  "log",
   "node_modules",
   "target",
   "vendor",
@@ -47,6 +51,10 @@ export interface WikiPageNode {
   absPath: string
   /** Best display title. */
   title: string
+  /** Typed team record kind (legacy pages default to `knowledge`). */
+  kind: WikiRecordKind
+  /** Resolved catalog summary: frontmatter, legacy index, or first paragraph. */
+  summary: string
   /** Raw markdown, retained for search snippets and encoding checks. */
   content: string
   parsed: ParsedWikiPage
@@ -58,9 +66,9 @@ export interface WikiPageNode {
   unresolved: WikiLink[]
   /** Page ids linking to this page (content pages only), sorted. */
   inbound: string[]
-  /** Whether `index.md` links to this page. */
+  /** Whether the record is self-cataloged (frontmatter) or listed in a legacy index.md. */
   cataloged: boolean
-  /** One-line summary from the `index.md` catalog entry, when present. */
+  /** Resolved summary (kept as an alias for older catalog callers). */
   catalogSummary?: string
 }
 
@@ -86,12 +94,8 @@ export interface WikiGraph {
   orphans: string[]
   /** Links that resolve to nothing. */
   dangling: DanglingLink[]
-  /** Content pages not linked from `index.md`. */
+  /** Content records with neither kind/summary nor a legacy index entry. */
   uncataloged: string[]
-  /** Content pages linked from `index.md` more than once (usually a merge artifact). */
-  duplicateCatalogEntries: string[]
-  /** Links written in `index.md` that resolve to nothing. */
-  indexEntriesMissingFile: DanglingLink[]
   /** Content pages with no frontmatter block at all. */
   pagesMissingFrontmatter: string[]
   /** Content pages whose frontmatter carries parse issues. */
@@ -199,8 +203,6 @@ const EMPTY_GRAPH: WikiGraph = {
   orphans: [],
   dangling: [],
   uncataloged: [],
-  duplicateCatalogEntries: [],
-  indexEntriesMissingFile: [],
   pagesMissingFrontmatter: [],
   frontmatterIssues: [],
   truncated: false,
@@ -266,9 +268,11 @@ export function buildWikiGraph(wikiDir: string, options: WikiGraphOptions = {}):
       relPath: relOf(absPath),
       absPath,
       title: parsed.frontmatter.title ?? parsed.headingTitle ?? base,
+      kind: recordKindOf(parsed.frontmatter.kind),
+      summary: "",
       content,
       parsed,
-      isContent: !NON_CONTENT_PAGE_IDS.has(id) && !id.startsWith("templates/"),
+      isContent: !NON_CONTENT_PAGE_IDS.has(id) && !id.startsWith("templates/") && !id.startsWith("log/"),
       outbound: [],
       unresolved: [],
       inbound: [],
@@ -276,68 +280,54 @@ export function buildWikiGraph(wikiDir: string, options: WikiGraphOptions = {}):
     })
   }
 
-  // Pass 1: resolve links.
+  // Pass 1: resolve links. Legacy index.md/log.md are bookkeeping from the old
+  // shared-file design: their links are never health findings or graph edges.
   const edges: { from: string; to: string }[] = []
   const dangling: DanglingLink[] = []
-  const indexEntriesMissingFile: DanglingLink[] = []
-  const indexLinkCounts = new Map<string, number>()
-  const countIndexLink = (target: string) => {
-    indexLinkCounts.set(target, (indexLinkCounts.get(target) ?? 0) + 1)
-  }
 
   for (const node of nodes.values()) {
+    if (node.id === "index" || node.id === "log") continue
     for (const link of node.parsed.links) {
       const target = resolveLinkTarget(link.target, idIndex, basenameIndex)
       if (!target || target === node.id) {
-        const entry = {
+        if (target === node.id) continue // Self-link: not dangling, just noise.
+        dangling.push({
           fromId: node.id,
           raw: link.target,
           target: normalizePageId(link.target),
-        }
-        if (target === node.id) continue // Self-link: not dangling, just noise.
-        // log.md is append-only history: a link to a page that existed then is
-        // not a current health finding. index.md is reported separately below.
-        if (node.id === "log") continue
-        dangling.push(entry)
-        if (node.id === "index") indexEntriesMissingFile.push(entry)
+        })
         continue
       }
       node.outbound.push(target)
       edges.push({ from: node.id, to: target })
-      if (node.id === "index") countIndexLink(target)
     }
   }
 
-  // Pass 2: backlinks (content pages only contribute inbound evidence) and
-  // index cataloging. Catalog evidence accepts both wikilinks and standard
-  // [text](page.md) links.
+  // Pass 2: backlinks (content pages only contribute inbound evidence).
   for (const { from, to } of edges) {
     const toNode = nodes.get(to)
     if (!toNode) continue
-    if (from === "index") toNode.cataloged = true
     if (from === "index" || from === "log") continue
     if (!toNode.inbound.includes(from)) toNode.inbound.push(from)
   }
 
+  // Legacy `index.md` is read-only: its entries only supply fallback summaries
+  // and catalog membership for old four-key pages that predate frontmatter
+  // `kind`/`summary`. It is never rewritten and never produces findings.
+  const legacyCataloged = new Set<string>()
+  const legacySummaries = new Map<string, string>()
   const indexNode = nodes.get("index")
   if (indexNode) {
-    for (const [id, summary] of parseCatalogSummaries(indexNode.content)) {
-      const target = nodes.get(id)
-      if (target) target.catalogSummary = summary
+    for (const link of indexNode.parsed.links) {
+      const target = resolveLinkTarget(link.target, idIndex, basenameIndex)
+      if (target) legacyCataloged.add(target)
     }
     for (const raw of indexNode.parsed.mdPageLinks) {
       const target = resolveLinkTarget(raw, idIndex, basenameIndex)
-      if (target) {
-        const toNode = nodes.get(target)
-        if (toNode) {
-          toNode.cataloged = true
-          countIndexLink(target)
-        }
-      } else {
-        const entry = { fromId: "index", raw, target: normalizePageId(raw) }
-        indexEntriesMissingFile.push(entry)
-        if (!dangling.some((d) => d.fromId === "index" && d.raw === raw)) dangling.push(entry)
-      }
+      if (target) legacyCataloged.add(target)
+    }
+    for (const [id, summary] of parseCatalogSummaries(indexNode.content)) {
+      if (nodes.has(id)) legacySummaries.set(id, summary)
     }
   }
 
@@ -348,18 +338,19 @@ export function buildWikiGraph(wikiDir: string, options: WikiGraphOptions = {}):
 
   for (const node of nodes.values()) {
     if (!node.isContent) continue
+    const fm = node.parsed.frontmatter
+    const summary = fm.summary ?? legacySummaries.get(node.id) ?? node.parsed.summary ?? ""
+    node.summary = summary
+    node.catalogSummary = summary
+    node.kind = recordKindOf(fm.kind)
+    node.cataloged = Boolean(fm.kind || fm.summary) || legacyCataloged.has(node.id)
     if (node.inbound.length === 0) orphans.push(node.id)
     if (!node.cataloged) uncataloged.push(node.id)
-    if (!node.parsed.frontmatter.present) pagesMissingFrontmatter.push(node.id)
-    for (const issue of node.parsed.frontmatter.issues) {
+    if (!fm.present) pagesMissingFrontmatter.push(node.id)
+    for (const issue of fm.issues) {
       frontmatterIssues.push({ id: node.id, message: issue.message })
     }
   }
-
-  const duplicateCatalogEntries = [...indexLinkCounts.entries()]
-    .filter(([id, count]) => count > 1 && nodes.get(id)?.isContent === true)
-    .map(([id]) => id)
-    .sort()
 
   for (const node of nodes.values()) node.inbound.sort()
   orphans.sort()
@@ -372,8 +363,6 @@ export function buildWikiGraph(wikiDir: string, options: WikiGraphOptions = {}):
     orphans,
     dangling,
     uncataloged,
-    duplicateCatalogEntries,
-    indexEntriesMissingFile,
     pagesMissingFrontmatter,
     frontmatterIssues,
     truncated,

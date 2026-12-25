@@ -2,12 +2,19 @@
  * Cheap structural status for a wiki: page counts, layout, latest log entry,
  * and deterministic graph health. No git walk; `wiki_lint` owns staleness.
  */
-import { readFileSync, realpathSync } from "node:fs"
+import { realpathSync } from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { getWikiGraph, type WikiGraphTrace } from "./graph.js"
 import type { CoverageEntry } from "./coverage.js"
+import { latestLogHeading, readLogEntries } from "./log.js"
 import { analyzePageHealth, formatByteSize, PAGE_H2_WARN_COUNT, PAGE_SIZE_WARN_BYTES } from "./page-health.js"
+import {
+  emptyRecordKindCounts,
+  formatRecordKindCounts,
+  recordKindOf,
+  type WikiRecordKindCounts,
+} from "./records.js"
 import type { SourceRootInfo } from "./source-refs.js"
 import type { WikiContentComparison } from "./sync.js"
 
@@ -17,13 +24,19 @@ export interface WikiStatusReport {
   exists: boolean
   pageCount: number
   contentPages: number
+  /** Typed record counts by kind (knowledge, skill, instruction). */
+  recordKinds: WikiRecordKindCounts
   /** Sorted content page ids, used to compare a worktree with canonical. */
   contentPageIds: string[]
   /** Directory (posix, root shown as `(root)`) -> page count. */
   directories: { directory: string; pages: number }[]
+  /** Legacy `index.md` presence (read-only; the catalog is derived). */
   hasIndex: boolean
+  /** True when legacy `log.md` or any immutable `log/` entry file exists. */
   hasLog: boolean
-  /** Last `## ...` heading in log.md, if any. */
+  /** Number of immutable log entry files (legacy log.md not counted). */
+  logEntries: number
+  /** Last `## ...` heading from legacy log.md or log entry files, if any. */
   latestLogEntry?: string
   orphans: number
   dangling: number
@@ -63,26 +76,6 @@ export interface WikiStatusOptions {
   onTrace?: (trace: WikiGraphTrace) => void
 }
 
-/** Read the latest `## ...` heading from log.md without walking git. */
-function latestLogEntry(logPath: string): string | undefined {
-  try {
-    const content = readFileSync(logPath, "utf-8")
-    let latest: string | undefined
-    let inFence = false
-    for (const line of content.replace(/\r\n/g, "\n").split("\n")) {
-      if (/^\s*(```|~~~)/.test(line)) {
-        inFence = !inFence
-        continue
-      }
-      if (inFence) continue
-      if (/^##\s+/.test(line.trim())) latest = line.trim()
-    }
-    return latest
-  } catch {
-    return undefined
-  }
-}
-
 /** Inspect a wiki directory. */
 export function inspectWiki(
   wikiDir: string,
@@ -99,10 +92,12 @@ export function inspectWiki(
       exists: false,
       pageCount: 0,
       contentPages: 0,
+      recordKinds: emptyRecordKindCounts(),
       contentPageIds: [],
       directories: [],
       hasIndex: false,
       hasLog: false,
+      logEntries: 0,
       orphans: 0,
       dangling: 0,
       uncataloged: 0,
@@ -115,6 +110,11 @@ export function inspectWiki(
 
   const contentNodes = [...graph.pages.values()].filter((node) => node.isContent)
   const contentPageIds = contentNodes.map((node) => node.id).sort()
+  const recordKinds = emptyRecordKindCounts()
+  for (const node of contentNodes) recordKinds[recordKindOf(node.kind)] += 1
+  // Only immutable `log/` entry files count; legacy `log.md` is read-only history.
+  const logEntries = readLogEntries(wikiDir).filter((entry) => entry.source !== "log.md").length
+  const latestLogEntry = latestLogHeading(wikiDir)
   const pageHealth = contentNodes
     .map((node) => ({ id: node.id, ...analyzePageHealth(node.content) }))
     .filter((entry) => entry.oversized || entry.headingHeavy)
@@ -157,13 +157,15 @@ export function inspectWiki(
     exists: true,
     pageCount: graph.pageCount,
     contentPages: contentNodes.length,
+    recordKinds,
     contentPageIds,
     directories: [...counts.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([directory, pages]) => ({ directory, pages })),
     hasIndex: graph.pages.has("index"),
-    hasLog: graph.pages.has("log"),
-    latestLogEntry: latestLogEntry(path.join(wikiDir, "log.md")),
+    hasLog: graph.pages.has("log") || logEntries > 0,
+    logEntries,
+    latestLogEntry,
     orphans: graph.orphans.length,
     dangling: graph.dangling.length,
     uncataloged: graph.uncataloged.length,
@@ -212,8 +214,10 @@ export function formatWikiStatus(
   const lines = [
     `**Wiki status** - \`${displayDir}\``,
     `- Pages: ${report.pageCount} (${report.contentPages} content)${report.truncated ? " - **scan hit the page cap; counts are floors**" : ""}`,
+    `- Records by kind: ${formatRecordKindCounts(report.recordKinds)}`,
     `- By directory: ${dirs || "(none)"}`,
-    `- index.md: ${report.hasIndex ? "present" : "**missing**"}; log.md: ${report.hasLog ? "present" : "**missing**"}`,
+    `- Catalog: derived from record frontmatter${report.hasIndex ? " (legacy index.md present, read-only)" : ""}`,
+    `- History: ${report.logEntries} immutable log entr${report.logEntries === 1 ? "y" : "ies"}${report.hasLog ? "" : " (none yet)"}; legacy log.md is read-only`,
     report.latestLogEntry ? `- Latest log: \`${report.latestLogEntry}\`` : "- Latest log: no entries",
     `- Structure: orphans ${report.orphans} | dangling ${report.dangling} | uncataloged ${report.uncataloged} | missing frontmatter ${report.pagesMissingFrontmatter} | frontmatter issues ${report.frontmatterIssues}`,
     `- Page health: ${report.pageHealth.length} flagged` +

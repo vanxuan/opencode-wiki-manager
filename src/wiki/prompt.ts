@@ -88,8 +88,8 @@ const ACCESS_RULES = (role: WikiRole): string => {
     return [
       "## writer access",
       "",
-      "This session is the **writer** for this checkout, so you may create and edit wiki pages.",
-      "Keep the wiki coherent: update `index.md` and append to `log.md` when you add or materially change a page.",
+      "This session is the **writer** for this checkout, so you may create, update, and delete wiki records.",
+      "Every record is a self-contained markdown file; never hand-edit legacy `index.md` or `log.md` (the catalog is derived and log entries are separate files).",
     ].join("\n")
   }
   if (role === "external") {
@@ -98,18 +98,17 @@ const ACCESS_RULES = (role: WikiRole): string => {
       "",
       "This wiki is **outside the current checkout** and is shared by every session and worktree on this machine. This session is **not isolated** for wiki writes, even when it runs in a Git worktree.",
       "There is no one-writer lock for the external directory. If a `writer` tool is available, call it with `action: \"status\"` before editing and claim it when you are not the writer; that lock covers canonical sessions only and does not coordinate other worktrees.",
-      "In a worktree there is no `writer` tool. Edit only when the user asked for wiki changes, re-read a page immediately before changing it, keep edits small, and never run `git` to commit the external wiki.",
-      "If another session may be editing the same pages, report durable findings instead of overwriting its work.",
-      "Keep the wiki coherent: update `index.md` and append to `log.md` when you add or materially change a page.",
+      "In a worktree there is no `writer` tool. Edit only when the user asked for wiki changes, re-read a record immediately before changing it, keep edits small, and never run `git` to commit the external wiki.",
+      "If another session may be editing the same records, report durable findings instead of overwriting its work.",
+      "Records are self-contained markdown files; never hand-edit legacy `index.md` or `log.md` (the catalog is derived and log entries are separate files).",
     ].join("\n")
   }
   if (role === "isolated") {
     return [
       "## worktree access",
       "",
-      "This session runs in an **isolated Git worktree**. You may create and edit wiki pages for this checkout; commit them in the worktree like any other change.",
-      "There is no one-writer lock and no `writer` tool in a worktree. Do not try to call it.",
-      "Keep the wiki coherent: update `index.md` and append to `log.md` when you add or materially change a page.",
+      "This session runs in an **isolated Git worktree**. Create, update, and delete records here and commit them like any change. There is no one-writer lock and no `writer` tool in a worktree.",
+      "Records and per-entry logs are self-contained files; never edit legacy `index.md` or `log.md`.",
     ].join("\n")
   }
   if (role === "shared") {
@@ -125,7 +124,7 @@ const ACCESS_RULES = (role: WikiRole): string => {
   return [
     "## read-only access",
     "",
-    "This session is **read-only** for this checkout. You may read the wiki and call the read-only wiki tools, but you must not create or edit wiki pages or run mutating commands.",
+    "This session is **read-only** for this checkout. You may read the wiki and call the read-only wiki tools, but you must not create, update, or delete wiki records or run mutating commands.",
     "If the user explicitly asks this session to maintain the wiki, call the `writer` tool with `action: \"claim\"` first, then proceed.",
   ].join("\n")
 }
@@ -138,7 +137,7 @@ function builtinProtocol(input: WikiPromptInput): string {
   const dir = input.displayDir
   const mode = writeMode(input.role)
   const tools = input.tools
-    ? "Use `wiki_context` for a task brief, `wiki_search` for a focused lookup, `wiki_ingest` to capture a durable finding, `wiki_log` for history, `wiki_help` for detail, `wiki_status` for layout, `wiki_graph` for links, and `wiki_lint` for the deterministic health report (including git staleness). Never grep the wiki for `[[links]]`."
+    ? "Use `wiki_context` for a task brief, `wiki_search` for a focused lookup (query, paths, tags, or kind), `wiki_ingest` to create/update a typed record, `wiki_delete` to remove obsolete records, `wiki_log` for history, `wiki_help` for detail, `wiki_status` for layout, `wiki_graph` for links, and `wiki_lint` for the deterministic health report (including git staleness). Never grep the wiki for `[[links]]`."
     : "Wiki tools are disabled for this plugin instance. Read the wiki files directly and report what you find."
 
   const ownsLayer =
@@ -152,106 +151,109 @@ function builtinProtocol(input: WikiPromptInput): string {
 
   const fileBack =
     input.role === "external"
-      ? "5. If the answer produced valuable analysis, re-read the target page first because another session may have changed it, then file it back as a page."
+      ? "5. If the answer produced valuable analysis, re-read the target record first because another session may have changed it, then share it back as a typed record."
       : mode === "edit"
-        ? "5. If the answer produced valuable analysis, file it back as a page."
+        ? "5. If the answer produced valuable analysis, share it back as a typed record."
         : mode === "read"
-          ? "5. If the answer produced valuable analysis, report it so the writer can file it as a page."
-          : "5. If the answer produced valuable analysis, file it back as a page when this session holds the writer role; otherwise report it so the writer can."
+          ? "5. If the answer produced valuable analysis, report it so the writer can share it as a typed record."
+          : "5. If the answer produced valuable analysis, share it back as a typed record when this session holds the writer role; otherwise report it so the writer can."
 
   const lintFix =
     input.role === "external"
-      ? "Fix what you can, append the findings to `log.md`, and re-lint. Re-read a page immediately before editing it because the external wiki is shared."
+      ? "Fix what you can, record a summary with `wiki_log`, and re-lint. Re-read a record immediately before editing it because the external wiki is shared."
       : mode === "edit"
-        ? "Fix what you can, append the findings to `log.md`, and re-lint."
+        ? "Fix what you can, record a summary with `wiki_log`, and re-lint."
         : mode === "read"
           ? "Report the findings without editing the wiki."
-          : "If this session holds the writer role, fix what you can, append the findings to `log.md`, and re-lint; otherwise report the findings without editing."
+          : "If this session holds the writer role, fix what you can, record a summary with `wiki_log`, and re-lint; otherwise report the findings without editing."
 
   const principle =
     input.role === "external"
       ? "- You write and maintain the wiki, but it is shared across checkouts: re-read before editing and keep changes small."
       : mode === "edit"
-        ? "- You write and maintain all wiki pages; never ask the user to write them."
+        ? "- You write and maintain all wiki records; never ask the user to write them."
         : mode === "read"
-          ? "- The writer maintains all wiki pages; report durable findings instead of editing."
+          ? "- The writer maintains all wiki records; report durable findings instead of editing."
           : "- When this session holds the writer role, you write and maintain the wiki; otherwise report durable findings instead of editing."
 
   return [
     "## Project wiki",
     "",
-    `This checkout keeps a persistent, interlinked knowledge wiki at \`${dir}\`. Treat it as durable project memory: synthesize what you learn from code, docs, and conversations into focused pages that future sessions can reuse.`,
+    `This checkout keeps a persistent, interlinked team knowledge base at \`${dir}\`. Treat it as durable memory: after each job, capture what teammates should reuse as focused typed records.`,
     "",
     "### Three layers",
     "",
     "- **Raw sources**: code, docs, READMEs. These are immutable; read them directly with the available read and search tools.",
-    `- **Wiki**: markdown pages under \`${dir}\`. ${ownsLayer}`,
+    `- **Wiki**: self-contained markdown records under \`${dir}\`. ${ownsLayer}`,
     "- **Schema**: this protocol.",
     "",
     "### Layout",
     "",
-    `- \`${dir}/index.md\` - content catalog: every page with a link and a one-line summary.`,
-    `- \`${dir}/log.md\` - append-only timeline, entries shaped \`## [YYYY-MM-DD] op | title\`.`,
-    `- \`${dir}/entities/\` - modules, services, key classes, components.`,
-    `- \`${dir}/concepts/\` - patterns, conventions, architectural decisions, gotchas.`,
-    `- \`${dir}/sources/\` - summaries of external articles, specs, and discussions.`,
+    `- Each record is one markdown file under \`${dir}/\`: \`concepts/\` (facts, decisions, gotchas), \`entities/\` (modules, services, components), \`skills/\` (runbooks and procedures), \`instructions/\` (rules and constraints), and \`sources/\` (external articles, specs, discussions).`,
+    "- **Derived catalog**: every record carries its own `kind` and `summary`; search, briefs, and status derive the catalog from record frontmatter. Legacy `index.md` is read-only and never rewritten.",
+    "- **Immutable history**: every log entry is a separate file under `log/` (one per write/job). Legacy `log.md` is read-only and never rewritten, so branches merge without index/log conflicts.",
     "",
-    "### Page frontmatter",
+    "### Record frontmatter",
     "",
-    "Every content page starts with:",
+    "Every content record starts with:",
     "",
     "```",
     "---",
-    "title: <page title>",
+    "title: <record title>",
+    "kind: knowledge | skill | instruction",
+    "summary: <one-line catalog summary>",
     "tags: [relevant tags]",
-    "sourceRefs: [file paths or URLs this page synthesizes]",
+    "sourceRefs: [file paths or URLs this record synthesizes]",
     "lastReviewed: YYYY-MM-DD",
     "---",
     "```",
     "",
-    "`sourceRefs` are checked against git: when a referenced file changes after `lastReviewed`, the page is reported as stale.",
+    "Kinds: **knowledge** = what we know (facts, decisions, invariants, gotchas); **skill** = how to do it (repeatable procedures, runbooks); **instruction** = what to do or avoid (rules, constraints, checklists).",
+    "",
+    "`sourceRefs` are checked against git: when a referenced file changes after `lastReviewed`, the record is reported as stale.",
     "",
     "`sourceRefs` are portable: write `<root>:<path>`, never an absolute path. `workspace` is this checkout, `canonical` is the canonical checkout, and a package directory beside the canonical checkout also resolves by name (an `opencode-` prefix is optional).",
     rootLine(input.roots),
     "",
     "### Operations",
     "",
-    "**Ingest** (when you learn something durable and this session may edit the wiki)",
-    "1. Read the source (code, doc, or external article).",
-    "2. Extract what it does, why it exists, and how it connects to existing knowledge.",
-    "3. Create or update the relevant entity or concept page, using portable `root:path` sourceRefs.",
-    "4. Add cross-references such as `[[entities/page-name]]` or `[[concepts/page-name]]` between related pages.",
-    "5. Update `index.md` for any new page.",
-    "6. Append to `log.md`: `## [YYYY-MM-DD] ingest | page title`.",
+    "**Share after a job (create / update / delete records)**",
+    "1. Read the source (code, doc, or external article) and decide what teammates should reuse after this job.",
+    "2. Classify it: `knowledge`, `skill`, or `instruction`.",
+    "3. Create or update the record with `wiki_ingest`: pass `kind`, `title`, `summary`, portable `sourceRefs`, and a concise body. Use `mode: \"update\"` to preserve omitted fields and `expectedRev` when editing a record you did not just read.",
+    "4. Link related records with `[[id]]` cross-references or `linkFrom`; link records instead of duplicating them.",
+    "5. Delete obsolete records with `wiki_delete` (`expectedRev`, optional `dryRun`) rather than leaving contradictions behind.",
+    "6. Never edit `index.md` or `log.md`; the tools write each log entry as its own file under `log/`.",
     "",
-    "**Query** (when the user asks a question)",
-    "1. Read `index.md` first to find relevant pages.",
-    `2. Read those pages; use ${tools ? "`wiki_graph` backlinks" : "markdown links and backlinks you can see"} to find related pages.`,
+    "**Query** (when the user asks a question or before a non-trivial edit)",
+    "1. Call `wiki_context` with the files you are about to touch and the task (optionally a `kind` filter); read the linked records.",
+    "2. Use `wiki_search` for a narrower lookup and `wiki_graph` for links/backlinks.",
     "3. Fall back to general code search when the wiki is insufficient.",
-    "4. Cite wiki pages in the answer where possible.",
+    "4. Cite record ids in the answer where possible.",
     fileBack,
     "",
     "**Lint** (periodically, or when `/wiki lint` is invoked)",
-    `${tools ? "Run `wiki_lint` first" : "Check the pages manually"}: it computes orphans, stale sourceRefs (git versus lastReviewed), dead refs, unresolved roots, non-portable absolute refs, dangling links, frontmatter issues, and index coverage. Then do the judgment checks it cannot: contradictions and important concepts lacking a page.`,
+    `${tools ? "Run `wiki_lint` first" : "Check the records manually"}: it computes orphans, stale sourceRefs (git versus lastReviewed), dead refs, unresolved roots, non-portable absolute refs, dangling links, frontmatter issues, record kinds/summaries, and catalog coverage. Then do the judgment checks it cannot: contradictions between records and important concepts lacking a record.`,
     "Rewrite absolute `sourceRefs` as portable `root:path` while fixing.",
     lintFix,
     "",
     "**Seed** (when `/wiki seed` is invoked and this session may edit the wiki)",
-    "Generate the initial wiki from existing sources:",
+    "Generate initial records from existing sources:",
     "1. Read README and top-level docs for the project overview.",
-    "2. Inspect the file structure and major modules for entity pages.",
-    "3. Identify conventions and decisions from code patterns for concept pages.",
-    "4. Create `index.md` listing every page.",
-    "5. Create `log.md` with an initial entry.",
-    "6. Keep pages focused: one concept per page, short prose.",
+    "2. Inspect the file structure and major modules for entity records.",
+    "3. Identify conventions and decisions from code patterns for concept, skill, and instruction records.",
+    "4. Create each record with `kind`, `summary`, portable `sourceRefs`, and today's `lastReviewed`; add cross-references.",
+    "5. Do not hand-write `index.md` or `log.md`: the catalog derives from record frontmatter and log entries are separate files.",
+    "6. Keep records focused: one concept per record, short prose.",
     "",
     "If the wiki does not exist yet, continue normal work unless the user asks to seed it. Do not create empty scaffolding speculatively.",
     "",
     "### Principles",
     "",
     principle,
-    "- File good analyses back as pages so explorations compound.",
-    "- One concept per page, cross-referenced rather than duplicated.",
+    "- Share reusable learnings after each job so teammates inherit knowledge, skills, and instructions.",
+    "- One concept per record, cross-referenced rather than duplicated; update and delete obsolete records.",
+    "- Records and log entries are separate files by design; never batch edits through shared `index.md`/`log.md`.",
     input.role === "external"
       ? `- The wiki is outside this checkout at \`${dir}\`; it is not versioned with the repository, so keep edits deliberate and reviewable.`
       : `- The wiki is git-trackable under \`${dir}\`; every edit is a diff.`,
@@ -291,7 +293,7 @@ function missingWikiProtocol(input: WikiPromptInput): string {
 function compactProtocol(input: WikiPromptInput): string {
   const dir = input.displayDir
   const tools = input.tools
-    ? "Use `wiki_context` before a code change, `wiki_search` for a topic, `wiki_ingest` to capture a finding, `wiki_log` for history, and `wiki_lint` for git staleness. Never grep the wiki for `[[links]]`."
+    ? "Use `wiki_context` before a code change, `wiki_search` (query/paths/tags/kind) for a topic, `wiki_ingest` to create/update a typed record, `wiki_delete` for obsolete records, `wiki_log` for history, and `wiki_lint` for git staleness. Never grep the wiki for `[[links]]`."
     : "Wiki tools are disabled; read the files directly."
   const edit =
     input.role === "reader"
@@ -305,28 +307,29 @@ function compactProtocol(input: WikiPromptInput): string {
   return [
     "## Project wiki",
     "",
-    `This checkout keeps a persistent, interlinked wiki at \`${dir}\`. Treat it as durable project memory.`,
+    `This checkout keeps a persistent, interlinked team wiki at \`${dir}\` (self-contained markdown records). Treat it as durable project memory.`,
     "",
     "### Layout and frontmatter",
     "",
-    `- \`${dir}/index.md\` catalogs every page; \`${dir}/log.md\` is append-only.`,
-    `- \`${dir}/entities/\`, \`${dir}/concepts/\`, and \`${dir}/sources/\` hold focused pages.`,
-    "- Every content page starts with `title`, `tags`, `sourceRefs`, and `lastReviewed`.",
+    "- Records live under `concepts/`, `entities/`, `skills/`, `instructions/`, and `sources/`.",
+    "- Every record starts with `title`, `kind`, `summary`, `tags`, `sourceRefs`, and `lastReviewed`.",
+    "- `kind` is `knowledge` (facts/decisions/invariants/gotchas), `skill` (runbooks/procedures), or `instruction` (rules/constraints).",
     "- `sourceRefs` are portable `root:path` values; never absolute paths.",
+    "- The catalog is derived from record frontmatter; never edit legacy `index.md` or `log.md`. Log entries are separate files under `log/`, so branches merge cleanly.",
     rootLine(input.roots),
     "",
     "### Operations",
     "",
-    "**Ingest**: read the source, update the relevant page, add cross-references, add it to `index.md`, and append to `log.md`.",
-    "**Query**: read `index.md` first, then the relevant pages; fall back to code search and cite pages.",
-    "**Lint**: run `wiki_lint` when asked; fix what this session may edit, then append a summary to `log.md`.",
-    "**Seed**: only when `/wiki seed` is invoked; build `index.md`, `log.md`, and focused pages from README/docs.",
+    "**Share after a job**: classify the lesson as knowledge/skill/instruction, create or update a record with `wiki_ingest` (`kind`, `title`, `summary`, `sourceRefs`, body), cross-reference related records, and delete obsolete ones with `wiki_delete`.",
+    "**Query**: call `wiki_context` with paths and task (optionally `kind`), then `wiki_search`; fall back to code search and cite records.",
+    "**Lint**: run `wiki_lint` when asked; fix what this session may edit, then record a summary with `wiki_log`.",
+    "**Seed**: only when `/wiki seed` is invoked; build typed records from README/docs; do not hand-write `index.md` or `log.md`.",
     "",
     "### Principles",
     "",
     `- ${edit}`,
-    "- One concept per page, cross-referenced rather than duplicated.",
-    "- File good analyses back as pages so explorations compound.",
+    "- One concept per record, cross-referenced rather than duplicated; update or delete stale records.",
+    "- Share reusable learnings after each job so teammates inherit knowledge, skills, and instructions.",
     "",
     tools,
   ].join("\n")
@@ -340,20 +343,18 @@ function minimalProtocol(input: WikiPromptInput): string {
   const dir = input.displayDir
   const tools = input.tools
     ? [
-        "Before changing code, call `wiki_context` with the files and task; read linked pages.",
-        "Use `wiki_search`, `wiki_log`, `wiki_lint`; `wiki_help` for detail.",
-        "Capture durable findings (decisions, gotchas/invariants, runbooks) with `wiki_ingest` (page, title, summary, sourceRefs, body); skip changelogs and release timelines.",
-        "Keep pages focused (<12 KB); ingest updates `index.md` and `log.md`.",
+        "Before edits, call `wiki_context` with files and task; read linked records. Use `wiki_search` (query/paths/tags/kind), `wiki_log`, `wiki_lint`, `wiki_help`.",
+        "After each job, share reusable learnings with `wiki_ingest`: `kind` = knowledge (facts/decisions/gotchas/invariants), skill (runbooks/procedures), or instruction (rules/constraints), plus `summary`, portable `sourceRefs`, concise body. Use `mode:\"update\"`/`append`; remove obsolete records with `wiki_delete`. Skip changelogs/release timelines.",
+        "Keep records focused (<12 KB); `index.md`/`log.md` are never rewritten (log entries are separate files), so branches merge without conflicts.",
       ].join(" ")
     : "Wiki tools are disabled; read the wiki files directly."
 
   return [
     "## Project wiki",
     "",
-    `Durable project memory at \`${dir}\` (markdown).`,
+    `Durable team memory at \`${dir}\` (markdown records).`,
     tools,
-    "Never grep the wiki for `[[links]]`; use `wiki_search`/`wiki_graph`.",
-    "Use portable `<root>:<path>` sourceRefs; one concept per page.",
+    "Never grep `[[links]]`; use `wiki_search`/`wiki_graph`. Portable `<root>:<path>` sourceRefs; one concept per record.",
   ].join("\n")
 }
 
@@ -437,10 +438,10 @@ export function buildWikiCommandInstructions(input: WikiCommandInput): string {
     if (input.role === "isolated") {
       return [
         intro,
-        "1. Review the diverged and local-only pages; keep durable findings current and move dated timelines to `log.md`.",
+        "1. Review the diverged and local-only records; keep durable findings current and move dated timelines to separate `log/` entry files.",
         `2. Commit the worktree wiki changes: \`git add ${dir} && git commit -m "docs(wiki): sync from worktree"\`.`,
-        "3. In the canonical checkout, merge or cherry-pick that commit and resolve conflicts there; never rewrite the worktree commit.",
-        "4. Run `wiki_lint` after merging and fix any stale or orphaned pages.",
+        "3. In the canonical checkout, merge or cherry-pick that commit; records and per-entry log files merge cleanly because shared `index.md`/`log.md` are not rewritten.",
+        "4. Run `wiki_lint` after merging and fix any stale or orphaned records.",
         "",
         role,
       ].join("\n")
@@ -448,7 +449,7 @@ export function buildWikiCommandInstructions(input: WikiCommandInput): string {
     return [
       intro,
       "When this checkout is canonical, commit wiki changes here and pull or cherry-pick wiki commits from worktrees; when running in a worktree, commit the worktree wiki first, then cherry-pick or merge that commit into the canonical checkout.",
-      "Re-read pages before resolving conflicts, then run `wiki_lint` and fix any stale or orphaned pages.",
+      "Record files and per-entry log files are separate, so merges should not conflict on shared catalogs; still review semantic overlap, run `wiki_lint`, and fix any stale or orphaned records.",
       "",
       role,
     ].join("\n")
@@ -470,18 +471,18 @@ export function buildWikiCommandInstructions(input: WikiCommandInput): string {
     const reportBlock = report ? ["", "Focused report:", "", report, ""].join("\n") : ""
     if (mode === "read") {
       return [
-        `Review the wiki page \`${page}\` at \`${dir}\` and report the changed sourceRefs to the user. Do not edit the wiki.`,
+        `Review the wiki record \`${page}\` at \`${dir}\` and report the changed sourceRefs to the user. Do not edit the wiki.`,
         reportBlock,
         role,
       ].join("\n")
     }
     return [
-      `Review the wiki page \`${page}\` at \`${dir}\`.`,
-      "1. Read the page and the sourceRefs listed in the focused report.",
-      `2. If the page is still accurate, set \`lastReviewed\` to ${today}.`,
-      "3. If it is not accurate, update the page first, then set `lastReviewed` to the date of the review.",
+      `Review the wiki record \`${page}\` at \`${dir}\`.`,
+      "1. Read the record and the sourceRefs listed in the focused report.",
+      `2. If it is still accurate, set \`lastReviewed\` to ${today}.`,
+      "3. If it is not accurate, update the record first (keep its `kind` and `summary` current), then set `lastReviewed` to the date of the review.",
       "4. Never change `lastReviewed` without actually reviewing the referenced sources.",
-      `5. Append a short \`## [${today}] review | ${page}\` entry to \`log.md\` when you change the date.`,
+      `5. Record the review with \`wiki_log\` (one immutable entry file; never edit \`log.md\`).`,
       reportBlock,
       role,
     ].join("\n")
@@ -557,8 +558,8 @@ export function buildWikiCommandInstructions(input: WikiCommandInput): string {
       return [
         `Lint the project wiki at \`${dir}\` and report the findings to the user. Do not edit the wiki.`,
         input.tools
-          ? "Run `wiki_lint` first, then do the judgment checks: contradictions between pages and important concepts that lack a page."
-          : "Inspect the pages directly for stale sourceRefs, orphans, dangling links, missing frontmatter, and index coverage, then do the judgment checks.",
+          ? "Run `wiki_lint` first, then do the judgment checks: contradictions between records and important concepts that lack a record."
+          : "Inspect the records directly for stale sourceRefs, orphans, dangling links, missing frontmatter, and catalog coverage, then do the judgment checks.",
         report,
         role,
       ].join("\n")
@@ -567,9 +568,9 @@ export function buildWikiCommandInstructions(input: WikiCommandInput): string {
       return [
         `Lint the project wiki at \`${dir}\`.`,
         input.tools
-          ? "Run `wiki_lint` first. If this session holds the writer role, fix the deterministic findings you can, then do the judgment checks: contradictions between pages and important concepts that lack a page."
-          : "Inspect the pages directly for stale sourceRefs, orphans, dangling links, missing frontmatter, and index coverage. If this session holds the writer role, fix what you can, then do the judgment checks.",
-        "If this session may edit the wiki, append a short summary of findings and fixes to `log.md` as `## [YYYY-MM-DD] lint | summary`; otherwise report the findings without editing.",
+          ? "Run `wiki_lint` first. If this session holds the writer role, fix the deterministic findings you can, then do the judgment checks: contradictions between records and important concepts that lack a record."
+          : "Inspect the records directly for stale sourceRefs, orphans, dangling links, missing frontmatter, and catalog coverage. If this session holds the writer role, fix what you can, then do the judgment checks.",
+        "If this session may edit the wiki, append a short summary of findings and fixes to the log with `wiki_log` (`action: \"append\"`; one entry file, never edit `log.md`); otherwise report the findings without editing.",
         report,
         role,
       ].join("\n")
@@ -577,9 +578,9 @@ export function buildWikiCommandInstructions(input: WikiCommandInput): string {
     return [
       `Lint the project wiki at \`${dir}\`.`,
       input.tools
-        ? "Run `wiki_lint` first, fix the deterministic findings you can, then do the judgment checks: contradictions between pages and important concepts that lack a page."
-        : "Inspect the pages directly for stale sourceRefs, orphans, dangling links, missing frontmatter, and index coverage, then do the judgment checks.",
-      "Append a short summary of findings and fixes to `log.md` as `## [YYYY-MM-DD] lint | summary`.",
+        ? "Run `wiki_lint` first, fix the deterministic findings you can, then do the judgment checks: contradictions between records and important concepts that lack a record."
+        : "Inspect the records directly for stale sourceRefs, orphans, dangling links, missing frontmatter, and catalog coverage, then do the judgment checks.",
+      "Append a short summary of findings and fixes to the log with `wiki_log` (`action: \"append\"`; one entry file, never edit `log.md`).",
       report,
       role,
     ].join("\n")
@@ -588,7 +589,7 @@ export function buildWikiCommandInstructions(input: WikiCommandInput): string {
   if (mode === "read") {
     return [
       `The user asked to seed the project wiki at \`${dir}\`, but this session cannot edit it.`,
-      "Do not create or edit wiki pages. If the user explicitly asked for changes, call the `writer` tool with action \"claim\" first, then rerun `/wiki seed`.",
+      "Do not create or edit wiki records. If the user explicitly asked for changes, call the `writer` tool with action \"claim\" first, then rerun `/wiki seed`.",
       "",
       role,
     ].join("\n")
@@ -598,9 +599,9 @@ export function buildWikiCommandInstructions(input: WikiCommandInput): string {
     return [
       `Seed the project wiki at \`${dir}\` from the existing project sources, if this session may edit it.`,
       "If a `writer` tool is available, claim the writer role first when you are not the writer; if no guard is active, proceed.",
-      "Read the README and top-level docs for the overview, inspect the file structure for entity pages, and identify conventions for concept pages.",
-      "Create or update `index.md` and `log.md`, keep one concept per page, add cross-references, and set frontmatter with accurate `sourceRefs` and today's `lastReviewed`.",
-      "If the wiki already exists, extend it rather than overwriting existing knowledge.",
+      "Read the README and top-level docs for the overview, inspect the file structure for entity records, and identify conventions for concept, skill, and instruction records.",
+      "Create typed records with `kind`, `summary`, portable `sourceRefs`, and today's `lastReviewed`; keep one concept per record and add cross-references.",
+      "Do not hand-write `index.md` or `log.md`: the catalog derives from record frontmatter and log entries are separate files. If the wiki already exists, extend it rather than overwriting existing knowledge.",
       "",
       role,
     ].join("\n")
@@ -608,9 +609,9 @@ export function buildWikiCommandInstructions(input: WikiCommandInput): string {
 
   return [
     `Seed the project wiki at \`${dir}\` from the existing project sources.`,
-    "Read the README and top-level docs for the overview, inspect the file structure for entity pages, and identify conventions for concept pages.",
-    "Create or update `index.md` and `log.md`, keep one concept per page, add cross-references, and set frontmatter with accurate `sourceRefs` and today's `lastReviewed`.",
-    "If the wiki already exists, extend it rather than overwriting existing knowledge.",
+    "Read the README and top-level docs for the overview, inspect the file structure for entity records, and identify conventions for concept, skill, and instruction records.",
+    "Create typed records with `kind`, `summary`, portable `sourceRefs`, and today's `lastReviewed`; keep one concept per record and add cross-references.",
+    "Do not hand-write `index.md` or `log.md`: the catalog derives from record frontmatter and log entries are separate files. If the wiki already exists, extend it rather than overwriting existing knowledge.",
     "",
     role,
   ].join("\n")

@@ -300,7 +300,7 @@ test("canonical setup registers the shared protocol, tools, and /wiki command", 
   assert.equal(typeof cleanup, "function")
   assert.deepEqual(
     h.tools.map((tool) => tool.name),
-    ["wiki_status", "wiki_graph", "wiki_lint", "wiki_search", "wiki_context", "wiki_log", "wiki_help", "wiki_ingest"],
+    ["wiki_status", "wiki_graph", "wiki_lint", "wiki_search", "wiki_context", "wiki_log", "wiki_help", "wiki_ingest", "wiki_delete"],
   )
   assert.equal(h.commands.length, 1)
   assert.equal(h.commands[0]?.name, "wiki")
@@ -471,7 +471,7 @@ test("cleanup logs a disabled event with registration count and lifetime", async
   assert.equal(typeof enabled?.setupId, "string")
   assert.equal(disabled?.version, PLUGIN_VERSION)
   assert.equal(disabled?.setupId, enabled?.setupId)
-  assert.equal(disabled?.registrations, 10)
+  assert.equal(disabled?.registrations, 11)
   assert.equal(typeof disabled?.lifetimeMs, "number")
   assert.equal(disabled?.reason, undefined)
 })

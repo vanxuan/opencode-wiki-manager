@@ -10,12 +10,15 @@ import { createHash } from "node:crypto"
 import * as path from "node:path"
 import type { WikiGraph, WikiPageNode } from "./graph.js"
 import { pageBasename } from "./page-parse.js"
+import type { WikiRecordKind } from "./records.js"
 import type { SourceResolver } from "./source-refs.js"
 
 /** One ranked page/section result. */
 export interface WikiSearchHit {
   page: string
   title: string
+  /** Typed team record kind (knowledge, skill, or instruction). */
+  kind: WikiRecordKind
   section: string
   score: number
   why: string[]
@@ -32,6 +35,8 @@ export interface WikiSearchInput {
   query?: string
   paths?: string[]
   tags?: string[]
+  /** Restrict results to one typed record kind. */
+  kind?: WikiRecordKind
   limit?: number
 }
 
@@ -128,7 +133,8 @@ function indexOf(graph: WikiGraph): SearchIndex {
     const terms = new Map<string, number>()
     addTerms(terms, node.title, 4)
     addTerms(terms, node.parsed.frontmatter.tags.join(" "), 3)
-    if (node.catalogSummary) addTerms(terms, node.catalogSummary, 2)
+    addTerms(terms, node.kind, 1)
+    if (node.summary) addTerms(terms, node.summary, 2)
     for (const section of node.parsed.sections) {
       addTerms(terms, section.heading, 2)
       addTerms(terms, section.text.slice(0, MAX_BODY_CHARS), 1)
@@ -406,6 +412,7 @@ export function searchWiki(
   }[] = []
 
   for (const page of index.pages) {
+    if (input.kind && page.node.kind !== input.kind) continue
     if (wantedTags.length > 0) {
       const tags = page.node.parsed.frontmatter.tags.map((tag) => tag.toLowerCase())
       if (!wantedTags.every((tag) => tags.includes(tag))) continue
@@ -449,15 +456,16 @@ export function searchWiki(
 
     const section = bestSection(page, queryTerms, idfByTerm, page.node.parsed.frontmatter.title ?? page.node.title)
     const pageSnippet = catalog
-      ? page.node.parsed.summary ?? section.text
+      ? page.node.summary || page.node.parsed.summary || ""
       : section.text.length > 0
         ? section.text
-        : page.node.catalogSummary ?? page.node.parsed.summary ?? ""
+        : page.node.summary || page.node.parsed.summary || ""
 
     candidates.push({
       hit: {
         page: page.node.id,
         title: page.node.title,
+        kind: page.node.kind,
         section: section.heading,
         score: Math.round(score * 1000) / 1000,
         why: why.length > 0 ? why : ["catalog"],
