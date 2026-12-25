@@ -180,7 +180,11 @@ test("appendTo inserts into the named section and duplicate append is unchanged"
         body: "x",
         knownPages: new Set(),
       }),
-    /does not exist/,
+    (error: unknown) =>
+      error instanceof WikiWriteError &&
+      error.code === "invalid-input" &&
+      /does not exist/.test(error.message) &&
+      /Available sections: # Checkout flow, ## Rules, ## Notes/.test(error.message),
   )
   void workspace
 })
@@ -229,12 +233,62 @@ test("brief falls back to path-term search for a missing path and shows shared-r
     workspace,
     resolver: createSourceResolver({ workspace, canonical: workspace }),
     paths: ["src/tax-calculation.ts", "src/checkout.ts"],
-    limit: 1,
+    limit: 3,
     budgetTokens: 1500,
   })
   assert.ok(brief.missingPaths.includes("src/tax-calculation.ts"))
   assert.ok(brief.fallbackHits > 0, "expected fallback hits from path terms")
+  assert.equal(brief.hits.length, 3)
   assert.match(brief.text, /Closest pages by path terms:.*concepts\/tax|Related by shared sourceRef:.*concepts\/discount.*workspace:src\/checkout\.ts/)
+})
+
+test("brief does not add fallback hits past the limit when initial hits already fill it", async () => {
+  const { workspace, wiki } = makeWorkspace()
+  writeFileSync(
+    path.join(wiki, "concepts", "region.md"),
+    [
+      "---",
+      'title: "Region stock"',
+      "tags: [stock]",
+      'sourceRefs: ["workspace:src/checkout.ts"]',
+      "lastReviewed: 2026-12-01",
+      "---",
+      "# Region stock",
+      "",
+      "Region stock verification uses the cart quantity.",
+      "",
+    ].join("\n"),
+    "utf8",
+  )
+  writeFileSync(
+    path.join(wiki, "concepts", "supplier.md"),
+    [
+      "---",
+      'title: "Supplier stock source"',
+      "tags: [supplier]",
+      'sourceRefs: ["workspace:src/supplier.ts"]',
+      "lastReviewed: 2026-12-01",
+      "---",
+      "# Supplier stock source",
+      "",
+      "A missing supplier stock source reports quantity.",
+      "",
+    ].join("\n"),
+    "utf8",
+  )
+  const brief = await buildWikiBrief({
+    graph: getWikiGraph(wiki),
+    displayDir: ".opencode/wiki",
+    workspace,
+    resolver: createSourceResolver({ workspace, canonical: workspace }),
+    paths: ["src/missing-stock.ts"],
+    query: "region stock verification cart",
+    limit: 1,
+    budgetTokens: 1500,
+  })
+  assert.equal(brief.hits.length, 1)
+  assert.equal(brief.fallbackHits, 0)
+  assert.doesNotMatch(brief.text, /missing path fallback/)
 })
 
 test("search tokenize folds Vietnamese diacritics", () => {

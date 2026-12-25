@@ -104,6 +104,7 @@ function fallbackHitsForPaths(
   resolver: SourceResolver | undefined,
   limit: number,
 ): WikiSearchHit[] {
+  if (limit <= 0) return []
   const seen = new Set(existingHits.map((hit) => hit.page))
   const fallback: WikiSearchHit[] = []
   for (const rawPath of missingPaths) {
@@ -186,14 +187,15 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
     )
     return one.hits.length === 0
   })
-  const fallbackHits = missingPaths.length > 0
+  const remaining = limit - initialHits.length
+  const fallbackHits = missingPaths.length > 0 && remaining > 0
     ? fallbackHitsForPaths(
         input.graph,
         missingPaths,
         initialHits,
         input.workspace,
         input.resolver,
-        Math.max(1, limit - initialHits.length),
+        remaining,
       )
     : []
   const hits = [...initialHits, ...fallbackHits]

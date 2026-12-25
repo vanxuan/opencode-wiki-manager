@@ -39,6 +39,36 @@ test("file logger merges context, emits valid JSONL, and rotates", async (t) => 
   }
 })
 
+test("the debug wrapper logs a bounded errorMessage for tool error results", async () => {
+  const events: { level: string; message: string; details?: Record<string, unknown> }[] = []
+  const logger: Logger = {
+    debug: (message, details) => events.push({ level: "debug", message, details }),
+    info: (message, details) => events.push({ level: "info", message, details }),
+    warn: (message, details) => events.push({ level: "warn", message, details }),
+    error: (message, details) => events.push({ level: "error", message, details }),
+  }
+  const config = { wikiDir: "", workspace: "", displayDir: "", maxPages: 10, logger } as WikiToolsConfig
+  const tool = withDebug(config, {
+    name: "wiki_ingest",
+    description: "Fails softly.",
+    input: { type: "object", properties: {} },
+    async execute() {
+      return {
+        content: `Section "Gotchas" does not exist in "concepts/email-repayment-link". ${"x".repeat(400)}`,
+        metadata: { error: true, code: "invalid-input" },
+      }
+    },
+  })
+
+  await tool.execute({}, { sessionID: "ses_test" })
+  assert.equal(events.length, 1)
+  const details = events[0]?.details ?? {}
+  assert.equal(details.error, true)
+  assert.equal(details.code, "invalid-input")
+  assert.match(String(details.errorMessage), /Section "Gotchas" does not exist/)
+  assert.ok(String(details.errorMessage).length <= 180)
+})
+
 test("the debug wrapper reports thrown tool failures as warnings", async () => {
   const events: { level: string; message: string; details?: Record<string, unknown> }[] = []
   const logger: Logger = {

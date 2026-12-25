@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.14 - 2026-12-25
+
+- **Tool diagnostics: bounded error messages on `toolError` results.** The
+  2026-12-23..25 Magento window (63 records on 0.3.13, 14 tool calls, zero
+  warn/error) exposed two `wiki_ingest` `invalid-input` failures at
+  `2026-12-24T02:25:19Z`/`02:25:30Z` against `concepts/email-repayment-link`:
+  the agent passed `appendTo: "Gotchas"` and `"Gotchas:"` for the page's
+  plain `Gotchas:` block, so the error never reached the debug log. Error
+  results now include a bounded `errorMessage` (clipped to 160 chars).
+- **`appendTo` missing-section errors list available headings.** The same
+  failure now reports `Available sections: # ..., ## ...` (up to 12, fence
+  aware), so a wrong heading is fixed in one call.
+- **`wiki_context` respects `limit` when adding missing-path fallback hits.**
+  `Math.max(1, limit - initialHits.length)` added a fallback hit even when
+  the initial search already filled `limit`, returning up to `limit + 1`
+  pages (observed 5 with default limit 4 at 2026-12-25T02:09:56Z and 5 with
+  `limit: 4` at 02:48:25Z). Fallback hits are now added only when room remains.
+- **Every log line carries `version` and `setupId`.** Setting lines had
+  `version`, but 38 other 0.3.13 lines (`context hook`, `tool`) had `setupId`
+  only. `withContext` now stamps the loaded version on every line.
+- Validation: 147 tests (146 pass, 1 symlink skip) on Node 24.23.0, typecheck
+  clean; new tests cover fallback-hit limit, missing-section heading hints,
+  bounded `errorMessage` on error results, and version/setupId on disabled.
+
 ## 0.3.13 - 2026-12-23
 
 - **Precision: coverage-aware multi-term search.** `wiki_search` and `wiki_context` no longer fill long natural-language queries with pages matching one common word. Multi-term lexical hits must match at least `max(2, ceil(terms × 0.3))` distinct query terms, and weak prose matches below 35% of the best pure-lexical score are dropped. `why` now prints the coverage, for example `term payment result thank (4/7)`. A query such as `OTP countdown register forgot password setting` returns only the OTP page, and `SWA-427` returns no hits instead of pages matching only `SWA`.

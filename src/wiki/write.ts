@@ -506,9 +506,15 @@ function normalizeHeading(value: string): string {
  */
 export function appendToSection(body: string, title: string, addition: string, pageId = "page"): string {
   const wanted = normalizeHeading(title)
-  const sections = sectionsOf(body).filter((section) => normalizeHeading(section.title) === wanted)
+  const allSections = sectionsOf(body)
+  const sections = allSections.filter((section) => normalizeHeading(section.title) === wanted)
   if (sections.length === 0) {
-    throw new WikiWriteError("invalid-input", `Section "${title}" does not exist in "${pageId}".`)
+    const available = allSections.slice(0, 12).map((section) => `${"#".repeat(section.level)} ${section.title}`)
+    const hint =
+      available.length > 0
+        ? ` Available sections: ${available.join(", ")}${allSections.length > 12 ? ", ..." : ""}.`
+        : " The page has no markdown headings."
+    throw new WikiWriteError("invalid-input", `Section "${title}" does not exist in "${pageId}".${hint}`)
   }
   if (sections.length > 1) {
     throw new WikiWriteError("invalid-input", `Section "${title}" appears ${sections.length} times in "${pageId}"; use a unique heading.`)

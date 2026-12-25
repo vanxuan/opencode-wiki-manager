@@ -126,7 +126,7 @@ export default Plugin.define({
     const canonical = isCanonicalLocation(ctx)
     const external = isWikiOutsideWorkspace(wikiDir, workspace)
     const role = resolveWikiRole(options.role, canonical, external)
-    const logger = withContext(baseLogger, { workspace, projectID, role, setupId })
+    const logger = withContext(baseLogger, { workspace, projectID, role, setupId, version: PLUGIN_VERSION })
 
     logProjectSettings(logger, settings)
 

@@ -107,10 +107,21 @@ export function withDebug(config: WikiToolsConfig, tool: ToolInfo): ToolInfo {
           result !== null && typeof result === "object" && "metadata" in result
             ? ((result as { metadata?: Record<string, unknown> }).metadata ?? {})
             : {}
+        const content =
+          result !== null && typeof result === "object" && "content" in result
+            ? (result as { content?: unknown }).content
+            : undefined
+        const errorMessage =
+          metadata.error === true && typeof content === "string" && content.length > 0
+            ? content.length > 160
+              ? `${content.slice(0, 159)}...`
+              : content
+            : undefined
         logger.debug("tool", {
           tool: tool.name,
           sessionID: context.sessionID,
           durationMs: Date.now() - startedAt,
+          ...(errorMessage !== undefined ? { errorMessage } : {}),
           ...metadata,
         })
         return result
