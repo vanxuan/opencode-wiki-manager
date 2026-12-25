@@ -18,7 +18,7 @@
   pages (observed 5 with default limit 4 at 2026-12-25T02:09:56Z and 5 with
   `limit: 4` at 02:48:25Z). Fallback hits are now added only when room remains.
 - **Every log line carries `version` and `setupId`.** Setting lines had
-  `version`, but 38 other 0.3.13 lines (`context hook`, `tool`) had `setupId`
+  `version`, but 27 other 0.3.13 lines (`context hook`, `tool`) had `setupId`
   only. `withContext` now stamps the loaded version on every line.
 - Validation: 147 tests (146 pass, 1 symlink skip) on Node 24.23.0, typecheck
   clean; new tests cover fallback-hit limit, missing-section heading hints,
