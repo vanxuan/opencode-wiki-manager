@@ -29,8 +29,10 @@ export function buildWikiHelp(topic: WikiHelpTopic, input: WikiPromptInput): str
     case "ingest":
       return [
         "## Wiki ingest",
-        "Call `wiki_ingest` after a durable finding. It writes the page, `index.md`, and `log.md`.",
+        "Call `wiki_ingest` after a durable finding: decisions, invariants/gotchas, architecture, and runbooks. Skip changelogs, release timelines, and task-by-task logs.",
+        "It writes the page, `index.md`, and `log.md`.",
         "Required for a create: `page`, `title`, `body`.",
+        "Keep pages focused: under 12,000 bytes and 12 level-2 headings; split current state from history and move dated entries to `log.md`.",
         "Prefer `tags` and portable `sourceRefs` (`workspace:path`, `canonical:path`, or a sibling package name).",
         "`reviewed: true` sets today's date; omit it on an update to preserve the existing date.",
         "Pass `expectedRev` from `wiki_search`/`wiki_context` when updating a page you did not just read.",
@@ -43,11 +45,11 @@ export function buildWikiHelp(topic: WikiHelpTopic, input: WikiPromptInput): str
     case "health":
       return [
         "## Wiki health",
-        "`wiki_lint` checks frontmatter, stale/dead refs, orphans, dangling links, index coverage, and encoding damage.",
-        "`wiki_status` reports layout, the logical `sourceRoots` table, and drift; `compare: \"content\"` hashes local and canonical pages in a worktree.",
+        "`wiki_lint` checks frontmatter, stale/dead refs, page health (oversized or heading-heavy pages), hot uncovered files, orphans, dangling links, index coverage, and encoding damage.",
+        "`wiki_status` reports layout, page health, the coverage backlog recorded by `wiki_context`, the logical `sourceRoots` table, and drift; `compare: \"content\"` hashes local and canonical pages in a worktree.",
         "Lint uses one bounded git walk per repository and caches by HEAD. It stays on demand.",
-        "`wiki_context` does not run git unless `freshness: \"top\"` is requested.",
-        "A path with no wiki page falls back to path-term search and lists closest pages in the coverage-gap line; with `logFindingIds`, debug tool lines include up to 4 bounded `missingPathSamples`.",
+        "`wiki_context` defaults to `freshness: \"top\"` (git staleness for the top hits); set `freshness: \"none\"` to skip the git probe.",
+        "A path with no wiki page falls back to path-term search, lists closest pages in the coverage-gap line, and records the gap in the coverage backlog shown by `wiki_status`; with `logFindingIds`, debug tool lines include up to 4 bounded `missingPathSamples`.",
         "`wiki_lint` reports dead refs with sourceRef suggestions and detected git renames, unresolved roots with sibling-checkout hints, focused-lint scope, and near-duplicate pages sharing the same sourceRefs.",
       ].join("\n")
     case "roles":
@@ -61,8 +63,8 @@ export function buildWikiHelp(topic: WikiHelpTopic, input: WikiPromptInput): str
     case "worktree":
       return [
         "## Worktrees",
-        "Each worktree has its own wiki copy. `wiki_status({ compare: \"content\" })` reports same/local-only/canonical-only/diverged pages.",
-        "`wiki_context` shows page-set drift only; content comparison is explicit.",
+        "Each worktree has its own wiki copy. `wiki_status({ compare: \"content\" })` reports same/local-only/canonical-only/diverged pages, and `wiki_context` warns when the local wiki content differs from canonical.",
+        "Run `/wiki sync` for role-aware guidance: commit the worktree wiki, then merge or cherry-pick that commit into the canonical checkout and run `wiki_lint`.",
         "The plugin never merges, commits, or deletes a worktree. Commit wiki changes from the worktree like any other change.",
       ].join("\n")
     default:

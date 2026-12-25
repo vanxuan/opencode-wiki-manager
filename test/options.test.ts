@@ -32,6 +32,8 @@ test("parseOptions keeps valid values", () => {
     writes: "auto",
     contextBudgetTokens: 1500,
     injectSubagents: true,
+    injectDigest: true,
+    captureNudge: false,
     logLevel: "debug",
     logFindingIds: false,
     logFile: "/tmp/wiki-manager.log",

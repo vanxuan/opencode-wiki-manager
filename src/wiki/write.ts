@@ -18,6 +18,7 @@ import {
 } from "node:fs"
 import * as path from "node:path"
 import { normalizePageId, pageSummary, type ParsedFrontmatter, parseWikiLinks, parseWikiPage, wikiBody } from "./page-parse.js"
+import { analyzePageHealth, formatByteSize, PAGE_H2_WARN_COUNT, PAGE_SIZE_WARN_BYTES } from "./page-health.js"
 import { parseSourceRef, suggestSourceRef, type SourceResolver } from "./source-refs.js"
 
 export type WikiWriteErrorCode =
@@ -321,6 +322,8 @@ export type WikiWarningKind =
   | "duplicateAppend"
   | "duplicateIndexEntries"
   | "orphan"
+  | "oversizedPage"
+  | "tooManyHeadings"
 
 function rootHint(resolver: SourceResolver, root: string): string {
   const alternatives = resolver.suggestRoot(root)
@@ -643,7 +646,10 @@ function normalizeBlock(text: string): string {
 
 /** True when the block occurs as whole lines already in the page body. */
 function containsBlock(body: string, block: string): boolean {
-  const lines = body.split(/\r?\n/).map((line) => line.trim())
+  const lines = body
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
   const want = block.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0)
   if (want.length === 0) return false
   for (let start = 0; start + want.length <= lines.length; start++) {
@@ -838,6 +844,24 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     : existing
       ? existing.content === rendered ? "unchanged" : "updated"
       : "created"
+
+  // Page-shape health: growing pages by dated appends turn references into
+  // timelines. Warn (not block) when a write creates or grows an oversized page.
+  if (action !== "unchanged") {
+    const health = analyzePageHealth(rendered)
+    if (health.oversized) {
+      warnings.push(
+        `Page "${id}" is over ${PAGE_SIZE_WARN_BYTES.toLocaleString("en-US")} bytes (${formatByteSize(health.bytes)}); split current state into focused pages and move history to log.md or a separate page.`,
+      )
+      warningKinds.oversizedPage = (warningKinds.oversizedPage ?? 0) + 1
+    }
+    if (health.headingHeavy) {
+      warnings.push(
+        `Page "${id}" has ${health.headings} level-2 headings (limit ${PAGE_H2_WARN_COUNT}); keep the current-state page focused instead of one heading per change.`,
+      )
+      warningKinds.tooManyHeadings = (warningKinds.tooManyHeadings ?? 0) + 1
+    }
+  }
 
   const indexPath = path.join(path.resolve(input.wikiDir), "index.md")
   const indexContent = existsSync(indexPath) ? readFileSync(indexPath, "utf-8") : "# Wiki index\n"

@@ -15,6 +15,7 @@ import * as path from "node:path"
 import {
   normalizePageId,
   pageBasename,
+  parseCatalogSummaries,
   parseWikiPage,
   type ParsedWikiPage,
   type WikiLink,
@@ -59,6 +60,8 @@ export interface WikiPageNode {
   inbound: string[]
   /** Whether `index.md` links to this page. */
   cataloged: boolean
+  /** One-line summary from the `index.md` catalog entry, when present. */
+  catalogSummary?: string
 }
 
 /** A `[[link]]` written on a page that resolves to no existing page. */
@@ -318,6 +321,10 @@ export function buildWikiGraph(wikiDir: string, options: WikiGraphOptions = {}):
 
   const indexNode = nodes.get("index")
   if (indexNode) {
+    for (const [id, summary] of parseCatalogSummaries(indexNode.content)) {
+      const target = nodes.get(id)
+      if (target) target.catalogSummary = summary
+    }
     for (const raw of indexNode.parsed.mdPageLinks) {
       const target = resolveLinkTarget(raw, idIndex, basenameIndex)
       if (target) {

@@ -44,6 +44,10 @@ export interface Options {
   readonly contextBudgetTokens: number
   /** Inject the protocol into child/subagent sessions. Default true. */
   readonly injectSubagents: boolean
+  /** Append a compact always-on wiki digest to the context hook. Default true. */
+  readonly injectDigest: boolean
+  /** After edits without `wiki_ingest`, admit one synthetic capture reminder on idle. Default false. */
+  readonly captureNudge: boolean
   readonly logLevel: LogLevel
   /** Optional JSON-lines log file (console output is not captured by the host). */
   readonly logFile?: string

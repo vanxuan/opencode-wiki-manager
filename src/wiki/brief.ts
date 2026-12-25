@@ -10,7 +10,7 @@ import { searchWiki, type WikiSearchHit } from "./search.js"
 import type { GitWalkCache } from "./git.js"
 import { computeStaleness } from "./staleness.js"
 import type { SourceResolver } from "./source-refs.js"
-import { pageSetDrift } from "./sync.js"
+import { compareWikiContent, type WikiContentComparison } from "./sync.js"
 
 export interface WikiBriefInput {
   graph: WikiGraph
@@ -26,6 +26,8 @@ export interface WikiBriefInput {
   freshness?: "none" | "top"
   /** Durable history-walk cache for freshness probes. */
   gitCache?: GitWalkCache
+  /** Injected clock for review age and staleness (tests). */
+  nowMs?: number
 }
 
 export interface WikiBriefResult {
@@ -162,6 +164,37 @@ function bestExtraSection(graph: WikiGraph, hit: WikiSearchHit): { heading: stri
   return node.parsed.sections.find((section) => section.heading.length > 0 && GOTCHA.test(section.heading))
 }
 
+function daysSinceReview(raw: string | undefined, nowMs: number): number | undefined {
+  if (!raw) return undefined
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw.trim())
+  if (iso) {
+    const reviewedMs = Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]))
+    return Math.max(0, Math.floor((nowMs - reviewedMs) / 86_400_000))
+  }
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed) ? Math.max(0, Math.floor((nowMs - parsed) / 86_400_000)) : undefined
+}
+
+function sectionOutline(graph: WikiGraph, hit: WikiSearchHit): string | undefined {
+  const node = graph.pages.get(hit.page)
+  if (!node) return undefined
+  const headings = node.parsed.sections
+    .filter((section) => section.level === 2 && section.heading.trim().length > 0)
+    .map((section) => section.heading.trim())
+  const unique = [...new Set(headings)]
+  return unique.length > 0 ? unique.slice(0, 8).join(", ") : undefined
+}
+
+function driftSummary(drift: WikiContentComparison): string | undefined {
+  if (!drift.enabled) return undefined
+  const parts: string[] = []
+  if (drift.diverged.length > 0) parts.push(`${drift.diverged.length} diverged`)
+  if (drift.localOnly.length > 0) parts.push(`${drift.localOnly.length} local-only`)
+  if (drift.canonicalOnly.length > 0) parts.push(`${drift.canonicalOnly.length} canonical-only`)
+  if (parts.length === 0) return undefined
+  return `Worktree wiki differs from canonical (${parts.join(", ")}${drift.truncated ? ", lists capped" : ""}). Run \`/wiki sync\` for merge and commit steps.`
+}
+
 /**
  * Build a compact brief. The returned text is already capped to roughly
  * `budgetTokens` using a 4 characters/token estimate.
@@ -172,6 +205,7 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
   const paths = [...new Set((input.paths ?? []).map((value) => value.trim()).filter(Boolean))]
   const tags = [...new Set((input.tags ?? []).map((value) => value.trim()).filter(Boolean))]
   const query = input.query?.trim() ?? ""
+  const nowMs = input.nowMs ?? Date.now()
 
   const search = searchWiki(
     input.graph,
@@ -201,14 +235,50 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
   const hits = [...initialHits, ...fallbackHits]
   const topIds = new Set(hits.map((hit) => hit.page))
 
+  const freshness: "none" | "top" = input.freshness === "top" ? "top" : "none"
+  let freshMs: number | undefined
+  let freshGitMs: number | undefined
+  let freshCached: number | undefined
+  const freshnessStates = new Map<string, string>()
+  let freshnessBlock: string | undefined
+  if (freshness === "top" && topIds.size > 0) {
+    const freshStartedAt = Date.now()
+    try {
+      const stale = await computeStaleness(input.graph, input.workspace, {
+        resolver: input.resolver,
+        pageFilter: (id) => topIds.has(id),
+        maxCommits: 100,
+        nowMs,
+        ...(input.gitCache ? { gitCache: input.gitCache } : {}),
+      })
+      freshMs = Date.now() - freshStartedAt
+      freshGitMs = stale.git.gitMs
+      freshCached = stale.git.cached
+      for (const page of stale.pages) freshnessStates.set(page.id, page.state)
+      const states = stale.pages.map((page) => `${page.id}: ${page.state}`)
+      if (states.length > 0) freshnessBlock = `Freshness: ${states.join(" | ")}`
+    } catch {
+      freshMs = Date.now() - freshStartedAt
+      freshnessBlock = "Freshness: unavailable (git probe failed)."
+    }
+  }
+
   const blocks: string[] = []
   const stats = [
     `${input.displayDir}`,
     `${[...input.graph.pages.values()].filter((page) => page.isContent).length} content page(s)`,
   ]
   if (search.terms.length > 0) stats.push(`${search.terms.length} query term(s)`)
-  const drift = pageSetDrift(input.graph.wikiDir, input.canonicalDir)
-  if (drift) stats.push(`worktree page set: +${drift.localOnly}/-${drift.canonicalOnly} vs canonical`)
+  const drift = compareWikiContent(input.graph.wikiDir, input.canonicalDir)
+  if (drift.enabled) {
+    const localOnly = drift.localOnly.length
+    const canonicalOnly = drift.canonicalOnly.length
+    const differs = localOnly + canonicalOnly + drift.diverged.length
+    if (localOnly > 0 || canonicalOnly > 0) {
+      stats.push(`worktree page set: +${localOnly}/-${canonicalOnly} vs canonical`)
+    }
+    if (differs > 0) stats.push(`${differs} page(s) differ from canonical`)
+  }
   blocks.push(`## Wiki brief\n${stats.join(" | ")}`)
 
   if (hits.length === 0) {
@@ -221,11 +291,17 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
 
   for (const hit of hits) {
     const node = input.graph.pages.get(hit.page)
+    const age = daysSinceReview(hit.lastReviewed, nowMs)
+    const state = freshnessStates.get(hit.page)
+    const reviewed = `${hit.lastReviewed ?? "unknown"}${age !== undefined ? ` (${age}d ago)` : ""}${state ? ` | ${state}` : ""}`
     const lines = [
       `### [[${hit.page}]] - ${hit.title}`,
       `why: ${hit.why.join("; ")}`,
-      `reviewed: ${hit.lastReviewed ?? "unknown"}${hit.sourceRefs.length > 0 ? ` | refs: ${hit.sourceRefs.length}` : ""}`,
+      `reviewed: ${reviewed}`,
     ]
+    if (hit.sourceRefs.length > 0) lines.push(`refs: ${hit.sourceRefs.join(", ")}`)
+    const outline = sectionOutline(input.graph, hit)
+    if (outline) lines.push(`sections: ${outline}`)
     if (hit.section.length > 0) lines.push(`#### ${hit.section}`)
     lines.push(clip(hit.snippet, MAX_EXCERPT))
 
@@ -235,6 +311,9 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
     }
     blocks.push(lines.join("\n"))
   }
+
+  const driftNote = driftSummary(drift)
+  if (driftNote) blocks.push(driftNote)
 
   const related = relatedPages(input.graph, hits, 6)
   const sharedRefs = sharedRefPages(input.graph, hits, 4)
@@ -262,30 +341,7 @@ export async function buildWikiBrief(input: WikiBriefInput): Promise<WikiBriefRe
     `${input.graph.uncataloged.length} uncataloged page(s)`,
   ]
   blocks.push(`Health: ${health.join(" | ")}`)
-
-  const freshness: "none" | "top" = input.freshness === "top" ? "top" : "none"
-  let freshMs: number | undefined
-  let freshGitMs: number | undefined
-  let freshCached: number | undefined
-  if (freshness === "top" && topIds.size > 0) {
-    const freshStartedAt = Date.now()
-    try {
-      const stale = await computeStaleness(input.graph, input.workspace, {
-        resolver: input.resolver,
-        pageFilter: (id) => topIds.has(id),
-        maxCommits: 100,
-        ...(input.gitCache ? { gitCache: input.gitCache } : {}),
-      })
-      freshMs = Date.now() - freshStartedAt
-      freshGitMs = stale.git.gitMs
-      freshCached = stale.git.cached
-      const states = stale.pages.map((page) => `${page.id}: ${page.state}`)
-      if (states.length > 0) blocks.push(`Freshness: ${states.join(" | ")}`)
-    } catch {
-      freshMs = Date.now() - freshStartedAt
-      blocks.push("Freshness: unavailable (git probe failed).")
-    }
-  }
+  if (freshnessBlock) blocks.push(freshnessBlock)
 
   // Keep the header and as many blocks as fit, then a short truncation note.
   const kept: string[] = []

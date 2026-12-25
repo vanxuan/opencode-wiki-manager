@@ -10,6 +10,8 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   writes: "auto",
   contextBudgetTokens: 1500,
   injectSubagents: true,
+  injectDigest: true,
+  captureNudge: false,
   logLevel: "error",
   logFindingIds: false,
 })
@@ -95,6 +97,8 @@ export function parseOptions(raw: unknown): Options {
     writes: enumeration(input.writes, WRITE_MODES, DEFAULT_OPTIONS.writes),
     contextBudgetTokens: boundedInteger(input.contextBudgetTokens, DEFAULT_OPTIONS.contextBudgetTokens, 250, 8000),
     injectSubagents: boolean(input.injectSubagents, DEFAULT_OPTIONS.injectSubagents),
+    injectDigest: boolean(input.injectDigest, DEFAULT_OPTIONS.injectDigest),
+    captureNudge: boolean(input.captureNudge, DEFAULT_OPTIONS.captureNudge),
     ...(typeof input.strictSourceRefs === "boolean" ? { strictSourceRefs: input.strictSourceRefs } : {}),
     logLevel: enumeration(input.logLevel, LOG_LEVELS, DEFAULT_OPTIONS.logLevel),
     logFindingIds: boolean(input.logFindingIds, DEFAULT_OPTIONS.logFindingIds),

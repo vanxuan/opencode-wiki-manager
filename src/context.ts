@@ -50,6 +50,32 @@ export interface SessionPromptRequest {
   readonly metadata?: Record<string, unknown>
 }
 
+/** Input accepted by `ctx.session.synthetic` (host-injected user-role message). */
+export interface SessionSyntheticRequest {
+  readonly sessionID: string
+  readonly text: string
+  readonly description?: string
+  readonly delivery?: "steer" | "queue"
+  readonly metadata?: Record<string, unknown>
+  readonly resume?: boolean
+}
+
+/** Input of the experimental `experimental.idle` session hook. */
+export interface SessionIdleInput {
+  readonly sessionID: string
+  readonly background?: readonly unknown[]
+}
+
+/** Input of the `execute.after` tool hook. */
+export interface ToolExecuteAfterInput {
+  readonly tool: string
+  readonly sessionID: string
+  readonly input?: unknown
+  readonly status: "completed" | "error"
+  readonly result?: unknown
+  readonly error?: unknown
+}
+
 /** Input of a registered command's `execute`. */
 export interface CommandInvocation {
   readonly sessionID: string
@@ -82,15 +108,26 @@ export interface PluginContext {
   }
   session: {
     prompt(input: SessionPromptRequest): Promise<unknown>
+    /** Host-injected message; optional on hosts that do not support capture nudges. */
+    synthetic?(input: SessionSyntheticRequest): Promise<unknown>
     /** Optional host lookup used to detect child/subagent sessions. */
     get?(input: { sessionID: string }): Promise<{ parentID?: string } | undefined>
     hook(
       name: "context",
       callback: (input: SessionContextInput) => Promise<void> | void,
     ): Promise<ToolRegistration>
+    hook(
+      name: "experimental.idle",
+      callback: (input: SessionIdleInput) => Promise<void> | void,
+    ): Promise<ToolRegistration>
   }
   tool: {
     transform(callback: (editor: ToolEditor) => void): Promise<ToolRegistration>
+    /** Optional host hook; absent on older hosts. */
+    hook?(
+      name: "execute.after",
+      callback: (input: ToolExecuteAfterInput) => Promise<void> | void,
+    ): Promise<ToolRegistration>
   }
   command: {
     transform(callback: (editor: CommandEditor) => void): Promise<ToolRegistration>

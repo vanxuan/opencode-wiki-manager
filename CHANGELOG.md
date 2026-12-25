@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.3.15 - 2026-12-25
+
+- **Recall: path-first briefs and a surface that shows trust signals.** Source
+  path matches now sort above lexical-only hits even when a prose page repeats
+  the query terms; every hit carries `pathMatched`, its portable `sourceRefs`,
+  review age (`(Nd ago)`), an H2 section outline, and (when freshness ran) a
+  staleness marker. `wiki_context` now defaults to `freshness: "top"` (git
+  staleness for the top hits); explicit `freshness: "none"` skips the probe.
+  Snippets clip on word boundaries instead of cutting mid-word. The brief also
+  reports content drift (`N page(s) differ from canonical`, `Worktree wiki
+  differs from canonical`, `/wiki sync`) instead of page-set counts only.
+- **Recall: catalog summaries and an always-on digest.** `index.md` summaries
+  are parsed (wikilink and wrapped markdown entries), attached to graph nodes
+  as `catalogSummary`, and indexed at weight 2 so a page's catalog summary is
+  searchable. The context hook appends a compact `## Wiki digest` (content
+  counts by directory, latest review, three recent log headings, top hubs)
+  built once per setup; new `injectDigest` option defaults to `true`.
+- **Capture guidance and page health.** The minimal protocol and `wiki_help`
+  now name capture examples (decisions, gotchas/invariants, runbooks) and
+  exclusions (changelogs, release timelines), and keep the minimal prompt
+  under 1,200 chars. `wiki_ingest` warns on oversized pages (>12,000 bytes) and
+  heading-heavy pages (>12 H2) with new `oversizedPage`/`tooManyHeadings`
+  `warningKinds`; duplicate appends stay unchanged without page-health noise.
+  `wiki_lint` and `wiki_status` report the same flags, focused lints scope
+  them to the focus, and `findingCount` includes them.
+- **Coverage feedback.** `wiki_context` records missing paths in a durable
+  per-workspace backlog in `ctx.storage` (deduped, capped at 200, pruned when
+  later covered) and `wiki_status` lists the backlog. Full `wiki_lint` runs add
+  **Hot uncovered files** from the bounded git churn walk (an exact `hotDays`
+  window, 1-365, default 14; commit counts persisted in the durable cache,
+  version 2, and a memory hit warms the durable entry). Low-signal root files,
+  lockfiles, binaries, excluded directories, and wiki files are skipped; the
+  hot probe requires an exact window so a wider cached staleness walk cannot
+  inflate commit counts. Focused lints skip it and `hotDays` is accepted by
+  `wiki_lint`.
+- **Worktree sync and optional capture nudge.** `/wiki sync` compares content
+  drift and submits role-aware commit/cherry-pick/lint guidance (readers and
+  external wikis get non-mutating guidance). New opt-in `captureNudge`
+  (default `false`) registers `execute.after` and experimental
+  `experimental.idle` hooks; after a completed mutating tool without
+  `wiki_ingest`, idle admits one synthetic `wiki_ingest` reminder with
+  `sourceRefs` unless background work is pending, with all hook/synthetic
+  paths guarded for older hosts. The git-walk cache now stores per-file
+  commit counts and warms the durable cache from a memory hit.
+- Validation: 166 tests on Node 24.23.0 (165 pass, 1 symlink skip; typecheck
+  clean); new `test/wiki-0315.test.ts` and `test/index.test.ts` cases cover
+  path-first ranking, catalog summaries, word-boundary snippets, brief
+  refs/age/outline/staleness/drift, default freshness, page health in
+  write/lint/status/ingest, coverage storage, hot uncovered files (including
+  the exact-window check after a wider cached walk), digest injection,
+  `/wiki sync`, capture nudge, and new option defaults. Workspace wiki cleanup
+  (current-state pages plus split history) is in the workspace repository, not
+  this package.
+
 ## 0.3.14 - 2026-12-25
 
 - **Tool diagnostics: bounded error messages on `toolError` results.** The

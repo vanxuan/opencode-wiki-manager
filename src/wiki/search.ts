@@ -23,6 +23,8 @@ export interface WikiSearchHit {
   sourceRefs: string[]
   lastReviewed?: string
   rev: string
+  /** True when a requested path matched this page's sourceRefs. */
+  pathMatched: boolean
 }
 
 /** Search input shared by `wiki_search` and the brief builder. */
@@ -126,6 +128,7 @@ function indexOf(graph: WikiGraph): SearchIndex {
     const terms = new Map<string, number>()
     addTerms(terms, node.title, 4)
     addTerms(terms, node.parsed.frontmatter.tags.join(" "), 3)
+    if (node.catalogSummary) addTerms(terms, node.catalogSummary, 2)
     for (const section of node.parsed.sections) {
       addTerms(terms, section.heading, 2)
       addTerms(terms, section.text.slice(0, MAX_BODY_CHARS), 1)
@@ -323,7 +326,11 @@ function snippet(
       found += 1
     }
   }
-  if (starts.length === 0) return `${flat.slice(0, maxChars - 1).trimEnd()}...`
+  if (starts.length === 0) {
+    const rawEnd = Math.min(flat.length, maxChars - 1)
+    const end = snapEnd(flat, 0, rawEnd)
+    return `${flat.slice(0, end).trimEnd()}...`
+  }
 
   // Pick the window covering the highest total query-term weight, so a snippet
   // anchored on a rare term beats one that only catches a common prefix word.
@@ -342,9 +349,27 @@ function snippet(
     }
   }
 
-  const start = Math.max(0, Math.min(bestStart, flat.length - maxChars))
-  const end = Math.min(flat.length, start + maxChars)
+  const start = snapStart(flat, Math.max(0, Math.min(bestStart, flat.length - maxChars)))
+  const end = snapEnd(flat, start, Math.min(flat.length, start + maxChars))
   return `${start > 0 ? "..." : ""}${flat.slice(start, end).trim()}${end < flat.length ? "..." : ""}`
+}
+
+/** Move a window start forward to the next word boundary. */
+function snapStart(flat: string, rawStart: number): number {
+  if (rawStart <= 0) return 0
+  if (flat[rawStart - 1] === " " || flat[rawStart] === " ") return flat[rawStart] === " " ? rawStart + 1 : rawStart
+  const next = flat.indexOf(" ", rawStart)
+  return next >= 0 ? next + 1 : rawStart
+}
+
+/** Move a window end backward to the end of the previous whole word. */
+function snapEnd(flat: string, start: number, rawEnd: number): number {
+  if (rawEnd >= flat.length) return flat.length
+  if (flat[rawEnd] === " " || flat[rawEnd - 1] === " ") {
+    return flat[rawEnd - 1] === " " ? rawEnd - 1 : rawEnd
+  }
+  const space = flat.lastIndexOf(" ", rawEnd)
+  return space > start ? space : rawEnd
 }
 
 function revision(content: string): string {
@@ -425,7 +450,9 @@ export function searchWiki(
     const section = bestSection(page, queryTerms, idfByTerm, page.node.parsed.frontmatter.title ?? page.node.title)
     const pageSnippet = catalog
       ? page.node.parsed.summary ?? section.text
-      : section.text.length > 0 ? section.text : page.node.parsed.summary ?? ""
+      : section.text.length > 0
+        ? section.text
+        : page.node.catalogSummary ?? page.node.parsed.summary ?? ""
 
     candidates.push({
       hit: {
@@ -438,6 +465,7 @@ export function searchWiki(
         sourceRefs: page.node.parsed.frontmatter.sourceRefs.slice(0, 8),
         lastReviewed: page.node.parsed.frontmatter.lastReviewedRaw,
         rev: revision(page.node.content),
+        pathMatched: Boolean(pathHit),
       },
       lexicalScore: lexical.score,
       hasSignal,
@@ -462,6 +490,9 @@ export function searchWiki(
     left: { hit: WikiSearchHit; lastReviewedMs: number },
     right: { hit: WikiSearchHit; lastReviewedMs: number },
   ): number => {
+    // A requested source path is the strongest task signal: keep every path
+    // match above lexical-only hits even when prose repeats the query terms.
+    if (left.hit.pathMatched !== right.hit.pathMatched) return left.hit.pathMatched ? -1 : 1
     if (right.hit.score !== left.hit.score) return right.hit.score - left.hit.score
     if (right.lastReviewedMs !== left.lastReviewedMs) return right.lastReviewedMs - left.lastReviewedMs
     return left.hit.page.localeCompare(right.hit.page)

@@ -1,5 +1,6 @@
 /** Shared configuration and small helpers for wiki tool wrappers. */
 import type { ToolInfo } from "../context.js"
+import type { CoverageStore } from "../wiki/coverage.js"
 import type { GitWalkCache } from "../wiki/git.js"
 import type { WikiRole } from "../wiki/prompt.js"
 import type { Logger, WikiWriteMode } from "../types.js"
@@ -34,6 +35,8 @@ export interface WikiToolsConfig {
   logFindingIds?: boolean
   /** Durable history-walk cache shared by lint and freshness probes. */
   gitCache?: GitWalkCache
+  /** Durable coverage-gap backlog written by `wiki_context` and shown by `wiki_status`. */
+  coverageStore?: CoverageStore
   /** Optional debug sink for tool timing and result summaries. */
   logger?: Logger
 }

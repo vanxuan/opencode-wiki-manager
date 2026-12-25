@@ -9,14 +9,22 @@ import type { WikiStatusReport } from "./status.js"
 import { formatWikiStatus } from "./status.js"
 
 /** Which `/wiki` action a prompt asks for. */
-export type WikiAction = "status" | "lint" | "review" | "seed" | "find" | "context" | "help"
+export type WikiAction = "status" | "lint" | "review" | "seed" | "find" | "context" | "help" | "sync"
 
 /** Resolve a `/wiki` argument to an action. Unknown or empty means status. */
 export function parseWikiAction(text: string): WikiAction {
   const trimmed = text.trim()
   const withoutCommand = trimmed.replace(/^\/wiki\b/i, "").trim()
   const word = withoutCommand.split(/\s+/)[0]?.toLowerCase()
-  if (word === "lint" || word === "review" || word === "seed" || word === "find" || word === "context" || word === "help") {
+  if (
+    word === "lint" ||
+    word === "review" ||
+    word === "seed" ||
+    word === "find" ||
+    word === "context" ||
+    word === "help" ||
+    word === "sync"
+  ) {
     return word
   }
   return "status"
@@ -332,10 +340,10 @@ function minimalProtocol(input: WikiPromptInput): string {
   const dir = input.displayDir
   const tools = input.tools
     ? [
-        `Before changing code, call \`wiki_context\` with the files you are about to touch and the task; read the linked pages before relying on them.`,
-        "Use `wiki_search` for a focused lookup, `wiki_log` for recent history, and `wiki_lint` for git-backed health.",
-        "After a durable finding, call `wiki_ingest` with page, title, summary, sourceRefs, and body; it updates `index.md` and `log.md`.",
-        "Use `wiki_help` for full guidance.",
+        "Before changing code, call `wiki_context` with the files and task; read linked pages.",
+        "Use `wiki_search`, `wiki_log`, `wiki_lint`; `wiki_help` for detail.",
+        "Capture durable findings (decisions, gotchas/invariants, runbooks) with `wiki_ingest` (page, title, summary, sourceRefs, body); skip changelogs and release timelines.",
+        "Keep pages focused (<12 KB); ingest updates `index.md` and `log.md`.",
       ].join(" ")
     : "Wiki tools are disabled; read the wiki files directly."
 
@@ -345,7 +353,7 @@ function minimalProtocol(input: WikiPromptInput): string {
     `Durable project memory at \`${dir}\` (markdown).`,
     tools,
     "Never grep the wiki for `[[links]]`; use `wiki_search`/`wiki_graph`.",
-    "Use portable `<root>:<path>` sourceRefs. Keep one concept per page; re-read before editing a shared wiki.",
+    "Use portable `<root>:<path>` sourceRefs; one concept per page.",
   ].join("\n")
 }
 
@@ -385,6 +393,8 @@ export interface WikiCommandInput extends WikiPromptInput {
   briefText?: string
   /** Pre-rendered help for `/wiki help`. */
   helpText?: string
+  /** Pre-rendered worktree/canonical comparison for `/wiki sync`. */
+  syncText?: string
 }
 
 /** Build the instructions submitted for `/wiki`, `/wiki lint`, or `/wiki seed`. */
@@ -402,6 +412,47 @@ export function buildWikiCommandInstructions(input: WikiCommandInput): string {
           : input.role === "shared"
             ? "This checkout may have a one-writer guard. If a `writer` tool is available, call it with action \"status\" first; when you are not the writer and the user asked for wiki changes, claim it before editing. If no `writer` tool is available, you may edit directly."
             : "This session is read-only. Do not edit the wiki; if the user explicitly asked for changes, call the `writer` tool with action \"claim\" first."
+
+  if (input.action === "sync") {
+    const comparison = input.syncText?.trim()
+    const intro = comparison
+      ? `Sync the project wiki at \`${dir}\` with the canonical checkout.\n\nComparison: ${comparison}`
+      : `Sync the project wiki at \`${dir}\` with the canonical checkout.`
+    if (mode === "read") {
+      return [
+        intro,
+        "This session is read-only. Do not edit the wiki or run git commands for it; report the drift to the user and ask the writer to sync.",
+        "",
+        role,
+      ].join("\n")
+    }
+    if (input.role === "external") {
+      return [
+        intro,
+        "This external wiki is shared across checkouts, so worktree-to-canonical cherry-picks do not apply. Reconcile differences directly only when the user asks, re-read before editing, do not commit the external wiki, then run `wiki_lint`.",
+        "",
+        role,
+      ].join("\n")
+    }
+    if (input.role === "isolated") {
+      return [
+        intro,
+        "1. Review the diverged and local-only pages; keep durable findings current and move dated timelines to `log.md`.",
+        `2. Commit the worktree wiki changes: \`git add ${dir} && git commit -m "docs(wiki): sync from worktree"\`.`,
+        "3. In the canonical checkout, merge or cherry-pick that commit and resolve conflicts there; never rewrite the worktree commit.",
+        "4. Run `wiki_lint` after merging and fix any stale or orphaned pages.",
+        "",
+        role,
+      ].join("\n")
+    }
+    return [
+      intro,
+      "When this checkout is canonical, commit wiki changes here and pull or cherry-pick wiki commits from worktrees; when running in a worktree, commit the worktree wiki first, then cherry-pick or merge that commit into the canonical checkout.",
+      "Re-read pages before resolving conflicts, then run `wiki_lint` and fix any stale or orphaned pages.",
+      "",
+      role,
+    ].join("\n")
+  }
 
   if (input.action === "review") {
     const page = input.page?.trim()

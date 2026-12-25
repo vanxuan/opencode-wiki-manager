@@ -15,10 +15,13 @@ import type { WikiRoleOption } from "./types.js"
 import { PLUGIN_VERSION } from "./version.js"
 import { createWikiTools } from "./wiki-tools.js"
 import { buildWikiBrief } from "./wiki/brief.js"
+import { createCoverageStore } from "./wiki/coverage.js"
+import { buildWikiDigest } from "./wiki/digest.js"
 import { createGitWalkCache } from "./wiki/git.js"
 import { getWikiGraph } from "./wiki/graph.js"
 import { buildWikiHelp, type WikiHelpTopic } from "./wiki/help.js"
 import { lintWiki } from "./wiki/lint.js"
+import { compareWikiContent } from "./wiki/sync.js"
 import {
   buildWikiCommandInstructions,
   buildWikiSystemPrompt,
@@ -42,6 +45,9 @@ export { DEFAULT_OPTIONS, parseOptions } from "./options.js"
 export type { LogLevel, Logger, Options, WikiProtocol, WikiRoleOption } from "./types.js"
 export { PLUGIN_VERSION } from "./version.js"
 export { createWikiTools, WIKI_GRAPH_TOOL, WIKI_LINT_TOOL, WIKI_STATUS_TOOL } from "./wiki-tools.js"
+export { buildWikiDigest } from "./wiki/digest.js"
+export { buildWikiBrief } from "./wiki/brief.js"
+export { analyzePageHealth, PAGE_H2_WARN_COUNT, PAGE_SIZE_WARN_BYTES } from "./wiki/page-health.js"
 export {
   buildWikiGraph,
   findPage,
@@ -159,6 +165,7 @@ export default Plugin.define({
     // Durable history-walk cache: the in-process cache dies on every reload,
     // and cold git walks dominate a large wiki's first lint.
     const gitCache = createGitWalkCache(ctx.storage)
+    const coverageStore = createCoverageStore(ctx.storage, workspace)
     const config = {
       wikiDir,
       workspace,
@@ -172,6 +179,7 @@ export default Plugin.define({
       contextBudgetTokens: options.contextBudgetTokens,
       logger,
       ...(gitCache ? { gitCache } : {}),
+      ...(coverageStore ? { coverageStore } : {}),
       ...(sourceRoots ? { sourceRoots } : {}),
       ...(options.strictSourceRefs !== undefined ? { strictSourceRefs: options.strictSourceRefs } : {}),
       ...(options.logFindingIds ? { logFindingIds: true } : {}),
@@ -195,6 +203,8 @@ export default Plugin.define({
       writes: options.writes,
       contextBudgetTokens: options.contextBudgetTokens,
       injectSubagents: options.injectSubagents,
+      injectDigest: options.injectDigest,
+      captureNudge: options.captureNudge,
       logFindingIds: options.logFindingIds,
       ...(options.logMaxBytes ? { logMaxBytes: options.logMaxBytes } : {}),
       wikiExists: existsSync(wikiDir),
@@ -240,6 +250,21 @@ export default Plugin.define({
       }
       const fullPrompt = buildWikiSystemPrompt({ ...promptInput, wikiExists: true })
       const missingPrompt = buildWikiSystemPrompt({ ...promptInput, wikiExists: false })
+      // Built at most once per setup so every request in the session sees the
+      // same digest text (cache-friendly). An empty digest is not cached, so a
+      // wiki seeded after setup starts getting one on its next context hook.
+      let digestCache: string | undefined
+      const getDigest = (): string => {
+        if (!options.injectDigest) return ""
+        if (digestCache === undefined) {
+          const built = buildWikiDigest({
+            graph: getWikiGraph(wikiDir, { maxPages: options.maxPages }),
+          })
+          if (built.length > 0) digestCache = built
+          return built
+        }
+        return digestCache
+      }
       const loggedSessions = new Set<string>()
       const skippedSessions = new Set<string>()
       const childSessions = new Map<string, boolean>()
@@ -276,7 +301,9 @@ export default Plugin.define({
           }
 
           const wikiExists = existsSync(wikiDir)
-          const systemPrompt = wikiExists ? fullPrompt : missingPrompt
+          const digest = wikiExists ? getDigest() : ""
+          const basePrompt = wikiExists ? fullPrompt : missingPrompt
+          const systemPrompt = digest ? `${basePrompt}\n\n${digest}` : basePrompt
           // One line per session is enough to see which session has the wiki;
           // logging every request drowns the file in identical lines.
           if (!loggedSessions.has(event.sessionID)) {
@@ -288,12 +315,83 @@ export default Plugin.define({
               wikiExists,
               protocol: options.protocol,
               promptChars: systemPrompt.length,
+              digestChars: digest.length,
               roots: roots.length,
             })
           }
           event.system.push({ type: "text", text: systemPrompt })
         }),
       )
+
+      const captureNudgeEnabled =
+        options.captureNudge &&
+        options.tools &&
+        options.writes !== "off" &&
+        role !== "reader"
+      if (captureNudgeEnabled) {
+        const pending = new Set<string>()
+        const mutatingTools = new Set([
+          "edit",
+          "write",
+          "patch",
+          "apply_patch",
+          "multiedit",
+          "shell",
+          "bash",
+          "execute",
+          "codemode",
+        ])
+        if (typeof ctx.tool.hook === "function") {
+          try {
+            registrations.push(
+              await ctx.tool.hook("execute.after", async (event) => {
+                try {
+                  if (!event || typeof event.sessionID !== "string") return
+                  if (event.status !== "completed") return
+                  if (event.tool === "wiki_ingest") {
+                    const result = event.result as { metadata?: { dryRun?: unknown } } | undefined
+                    if (result?.metadata?.dryRun === true) return
+                    pending.delete(event.sessionID)
+                    return
+                  }
+                  if (mutatingTools.has(event.tool)) pending.add(event.sessionID)
+                } catch {
+                  // Bookkeeping must never affect tool execution.
+                }
+              }),
+            )
+          } catch (error) {
+            logger.debug("capture nudge tool hook unavailable", { error: String(error) })
+          }
+        }
+        try {
+          registrations.push(
+            await ctx.session.hook("experimental.idle", async (event) => {
+              try {
+                if (!event || typeof event.sessionID !== "string") return
+                if ((event.background?.length ?? 0) > 0) return
+                if (!pending.has(event.sessionID)) return
+                pending.delete(event.sessionID)
+                if (!ctx.session.synthetic) return
+                if (await isChildSession(event.sessionID)) return
+                await ctx.session.synthetic({
+                  sessionID: event.sessionID,
+                  text:
+                    "You changed files in this session. If you learned a durable finding " +
+                    "(a decision, invariant, gotcha, or runbook), capture it with `wiki_ingest` " +
+                    "using portable `sourceRefs`; otherwise ignore this reminder.",
+                  description: "wiki capture reminder",
+                })
+                logger.debug("capture nudge", { sessionID: event.sessionID })
+              } catch (error) {
+                logger.debug("capture nudge failed", { error: String(error) })
+              }
+            }),
+          )
+        } catch (error) {
+          logger.debug("capture nudge idle hook unavailable", { error: String(error) })
+        }
+      }
 
       if (options.tools) {
         for (const tool of wikiTools) {
@@ -310,7 +408,7 @@ export default Plugin.define({
           editor.add({
             name: "wiki",
             description:
-              "Show wiki status, lint or review the project wiki, or seed it from existing project sources",
+              "Show wiki status, lint or review the project wiki, sync a worktree wiki with canonical, or seed it from existing project sources",
             async execute(input: CommandInvocation) {
               const startedAt = Date.now()
               const action = parseWikiAction(input.prompt.text)
@@ -341,6 +439,18 @@ export default Plugin.define({
               let searchText: string | undefined
               let briefText: string | undefined
               let helpText: string | undefined
+              let syncText: string | undefined
+              let syncComparison: ReturnType<typeof compareWikiContent> | undefined
+              if (action === "sync") {
+                if (!canonicalWikiDir) {
+                  syncText = "The current checkout is canonical."
+                } else {
+                  syncComparison = compareWikiContent(wikiDir, canonicalWikiDir, options.maxPages)
+                  syncText = syncComparison.enabled
+                    ? `${syncComparison.same} same | ${syncComparison.localOnly.length} local-only | ${syncComparison.canonicalOnly.length} canonical-only | ${syncComparison.diverged.length} diverged${syncComparison.truncated ? " (lists capped)" : ""}`
+                    : syncComparison.reason ?? "No canonical wiki is available to compare."
+                }
+              }
               if ((action === "find" || action === "context") && query) {
                 const graph = getWikiGraph(wikiDir, { maxPages: options.maxPages })
                 if (action === "find") {
@@ -395,6 +505,7 @@ export default Plugin.define({
                 ...(searchText ? { searchText } : {}),
                 ...(briefText ? { briefText } : {}),
                 ...(helpText ? { helpText } : {}),
+                ...(syncText ? { syncText } : {}),
               })
 
               logger.debug("command", {
@@ -420,6 +531,14 @@ export default Plugin.define({
                       gitMs: review.staleness.git.gitMs,
                       gitFailed: review.staleness.git.failed,
                       gitSlow: review.staleness.git.slow,
+                    }
+                  : {}),
+                ...(syncComparison?.enabled
+                  ? {
+                      syncSame: syncComparison.same,
+                      syncDiverged: syncComparison.diverged.length,
+                      syncLocalOnly: syncComparison.localOnly.length,
+                      syncCanonicalOnly: syncComparison.canonicalOnly.length,
                     }
                   : {}),
               })
@@ -454,6 +573,8 @@ export default Plugin.define({
       contextBudgetTokens: options.contextBudgetTokens,
       toolCount: wikiTools.length,
       injectSubagents: options.injectSubagents,
+      injectDigest: options.injectDigest,
+      captureNudge: options.captureNudge,
       wikiExists: existsSync(wikiDir),
     })
 

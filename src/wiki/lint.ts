@@ -6,8 +6,11 @@
  * pages) stay the agent's job and are listed as such in the report footer.
  */
 import { findPage, getWikiGraph, type WikiGraph, type WikiGraphOptions } from "./graph.js"
+import { computeHotUncovered, type HotUncoveredResult } from "./coverage.js"
 import type { GitWalkCache } from "./git.js"
 import { normalizePageId } from "./page-parse.js"
+import { analyzePageHealth, formatByteSize, PAGE_H2_WARN_COUNT, PAGE_SIZE_WARN_BYTES } from "./page-health.js"
+import { createSourceResolver } from "./source-refs.js"
 import {
   computeStaleness,
   emptyStalenessResult,
@@ -20,6 +23,8 @@ import {
 export interface WikiLintOptions extends WikiGraphOptions {
   /** Max commits in the single git-log walk (staleness). Default 500. */
   maxCommits?: number
+  /** Window in days for the hot-uncovered-files report. Default 14. */
+  hotDays?: number
   /** Injected clock (tests). */
   nowMs?: number
   /** Canonical checkout, used to resolve `canonical:` and sibling roots. */
@@ -66,6 +71,10 @@ export interface WikiLintReport {
   encodingIssues: { id: string; count: number }[]
   /** Content pages with exactly the same non-empty sourceRefs set. */
   nearDuplicates: string[][]
+  /** Pages over the size/heading budget; advisory split candidates. */
+  pageHealth: { id: string; bytes: number; headings: number; oversized: boolean; headingHeavy: boolean }[]
+  /** Files changed most in the hot window that no page sourceRef covers (full lints only). */
+  hotUncovered?: HotUncoveredResult
   staleness: StalenessResult
   /** Present when `page` or `dir` narrowed the ref checks. */
   focus?: WikiLintFocus
@@ -110,6 +119,7 @@ export async function lintWiki(
       portability: [],
       encodingIssues: [],
       nearDuplicates: [],
+      pageHealth: [],
       staleness: emptyStalenessResult(),
       ...(focusRequested
         ? {
@@ -167,6 +177,32 @@ export async function lintWiki(
     .filter((group) => group.length > 1)
     .map((group) => [...group].sort())
     .sort((left, right) => (left[0] ?? "").localeCompare(right[0] ?? ""))
+  const pageHealth = focusedContent
+    .map((page) => ({ id: page.id, ...analyzePageHealth(page.content) }))
+    .filter((entry) => entry.oversized || entry.headingHeavy)
+    .sort((left, right) => left.id.localeCompare(right.id))
+  let hotUncovered: HotUncoveredResult | undefined
+  if (!focusRequested) {
+    const resolver = createSourceResolver({
+      workspace: cwd,
+      canonical: options.canonical ?? cwd,
+      ...(options.sourceRoots ? { roots: options.sourceRoots } : {}),
+    })
+    const hot = await computeHotUncovered({
+      graph,
+      workspace: cwd,
+      resolver,
+      days: options.hotDays ?? 14,
+      maxCommits: options.maxCommits ?? 500,
+      ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+      ...(options.gitCache ? { gitCache: options.gitCache } : {}),
+    })
+    if (hot.ok) hotUncovered = hot
+  }
+  const pageHealthFindings = pageHealth.reduce(
+    (sum, entry) => sum + (entry.oversized ? 1 : 0) + (entry.headingHeavy ? 1 : 0),
+    0,
+  )
   const findingCount =
     graph.orphans.length +
     graph.dangling.length +
@@ -180,7 +216,8 @@ export async function lintWiki(
     counts["unverified-refs"] +
     emptyRefs.length +
     encodingIssues.length +
-    nearDuplicates.length
+    nearDuplicates.length +
+    pageHealthFindings
 
   return {
     wikiDir,
@@ -199,6 +236,8 @@ export async function lintWiki(
     portability,
     encodingIssues,
     nearDuplicates,
+    pageHealth,
+    ...(hotUncovered ? { hotUncovered } : {}),
     staleness,
     ...(focusRequested
       ? {
@@ -311,6 +350,36 @@ export function formatLintReport(report: WikiLintReport, cap = 25): string {
   }
   if (report.encodingIssues.length > cap) {
     lines.push(`    _(+${report.encodingIssues.length - cap} more pages)_`)
+  }
+
+  if (report.pageHealth.length > 0) {
+    lines.push(
+      `- **Oversized pages** (over ${PAGE_SIZE_WARN_BYTES.toLocaleString("en-US")} bytes or ${PAGE_H2_WARN_COUNT} level-2 headings; split current state from history): ${report.pageHealth.length}`,
+    )
+    for (const entry of report.pageHealth.slice(0, cap)) {
+      const flags = [
+        entry.oversized ? "oversized" : "",
+        entry.headingHeavy ? "too many headings" : "",
+      ].filter(Boolean)
+      lines.push(
+        `    \`${entry.id}\`: ${formatByteSize(entry.bytes)}, ${entry.headings} H2 (${flags.join(", ")})`,
+      )
+    }
+    if (report.pageHealth.length > cap) {
+      lines.push(`    _(+${report.pageHealth.length - cap} more pages)_`)
+    }
+  }
+
+  if (report.hotUncovered && report.hotUncovered.files.length > 0) {
+    lines.push(
+      `- **Hot uncovered files** (most changed in ${report.hotUncovered.days} day(s), no page sourceRef): ${report.hotUncovered.files.length}`,
+    )
+    for (const file of report.hotUncovered.files.slice(0, cap)) {
+      lines.push(`    \`${file.path}\`: ${file.commits} commit(s)`)
+    }
+    if (report.hotUncovered.files.length > cap) {
+      lines.push(`    _(+${report.hotUncovered.files.length - cap} more files)_`)
+    }
   }
 
   if (report.nearDuplicates.length > 0) {

@@ -8,17 +8,40 @@ import type {
   CommandDefinition,
   PluginContext,
   SessionContextInput,
+  SessionIdleInput,
   SessionPromptRequest,
+  ToolExecuteAfterInput,
   ToolInfo,
 } from "../src/context.js"
+
+interface SyntheticCall {
+  sessionID: string
+  text: string
+  description?: string
+  delivery?: string
+}
+
+// Test harness hooks are invoked with arbitrary structural inputs.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type HookCallback = (input: any) => Promise<void> | void
+
+interface StorageLike {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+}
 
 interface Harness {
   ctx: PluginContext
   readonly tools: ToolInfo[]
   readonly commands: CommandDefinition[]
   readonly promptCalls: SessionPromptRequest[]
+  readonly syntheticCalls: SyntheticCall[]
+  readonly hooks: Record<string, HookCallback>
+  readonly toolHooks: Record<string, HookCallback>
+  readonly storageValues: Map<string, unknown>
   contextHook?: (input: SessionContextInput) => Promise<void> | void
   sessionHookDisposed: number
+  toolHookDisposed: number
   toolTransformDisposed: boolean
   commandTransformDisposed: boolean
 }
@@ -29,6 +52,8 @@ function harness(
     canonical?: string
     options?: Record<string, unknown>
     getSession?: (input: { sessionID: string }) => Promise<{ parentID?: string } | undefined>
+    omitToolHook?: boolean
+    rejectIdleHook?: boolean
   } = {},
 ): Harness {
   const directory = input.directory ?? "/project"
@@ -36,31 +61,57 @@ function harness(
   const tools: ToolInfo[] = []
   const commands: CommandDefinition[] = []
   const promptCalls: SessionPromptRequest[] = []
+  const syntheticCalls: SyntheticCall[] = []
+  const hooks: Record<string, HookCallback> = {}
+  const toolHooks: Record<string, HookCallback> = {}
+  const storageValues = new Map<string, unknown>()
+  const storage: StorageLike = {
+    async get(key) {
+      return storageValues.get(key)
+    },
+    async set(key, value) {
+      storageValues.set(key, JSON.parse(JSON.stringify(value)) as unknown)
+    },
+  }
 
   const h: Harness = {
     ctx: undefined as unknown as PluginContext,
     tools,
     commands,
     promptCalls,
+    syntheticCalls,
+    hooks,
+    toolHooks,
+    storageValues,
     sessionHookDisposed: 0,
+    toolHookDisposed: 0,
     toolTransformDisposed: false,
     commandTransformDisposed: false,
   }
 
-  const ctx: PluginContext = {
+  const ctx = {
     options: { logLevel: "silent", ...input.options },
+    storage,
     location: {
       directory,
       project: { id: "proj_1", canonical },
     },
     session: {
-      async prompt(request) {
+      async prompt(request: SessionPromptRequest) {
         promptCalls.push(request)
       },
+      async synthetic(request: SyntheticCall) {
+        syntheticCalls.push(request)
+      },
       ...(input.getSession ? { get: input.getSession } : {}),
-      async hook(name, callback) {
-        assert.equal(name, "context")
-        h.contextHook = callback
+      async hook(name: string, callback: HookCallback) {
+        if (name !== "context" && input.rejectIdleHook) {
+          throw new Error(`unsupported session hook: ${name}`)
+        }
+        hooks[name] = callback
+        if (name === "context") {
+          h.contextHook = callback as unknown as (event: SessionContextInput) => Promise<void> | void
+        }
         return {
           async dispose() {
             h.sessionHookDisposed += 1
@@ -69,7 +120,19 @@ function harness(
       },
     },
     tool: {
-      async transform(callback) {
+      ...(input.omitToolHook
+        ? {}
+        : {
+            async hook(name: string, callback: HookCallback) {
+              toolHooks[name] = callback
+              return {
+                async dispose() {
+                  h.toolHookDisposed += 1
+                },
+              }
+            },
+          }),
+      async transform(callback: (editor: { add(tool: ToolInfo): void }) => void) {
         callback({
           add(tool) {
             tools.push(tool)
@@ -83,7 +146,7 @@ function harness(
       },
     },
     command: {
-      async transform(callback) {
+      async transform(callback: (editor: { add(definition: CommandDefinition): void }) => void) {
         callback({
           add(definition) {
             commands.push(definition)
@@ -96,7 +159,7 @@ function harness(
         }
       },
     },
-  }
+  } as unknown as PluginContext
 
   h.ctx = ctx
   return h
@@ -602,4 +665,205 @@ test("setup skips when disabled or the wiki directory would scan a checkout", as
   assert.equal(canonicalRoot.tools.length, 0)
   assert.equal(canonicalRoot.commands.length, 0)
   assert.equal(canonicalRoot.contextHook, undefined)
+})
+
+test("context hook injects an always-on wiki digest and injectDigest: false omits it", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wiki-manager-digest-"))
+  const wiki = join(root, ".opencode", "wiki")
+  mkdirSync(join(wiki, "concepts"), { recursive: true })
+  writeFileSync(join(wiki, "index.md"), "# Wiki index\n\n- [[concepts/a]] - Alpha page.\n", "utf8")
+  writeFileSync(
+    join(wiki, "log.md"),
+    "# Wiki log\n\n## [2026-12-25] feat | digest test heading\n",
+    "utf8",
+  )
+  writeFileSync(
+    join(wiki, "concepts", "a.md"),
+    "---\ntitle: Alpha\ntags: [wiki]\nsourceRefs: []\nlastReviewed: 2026-12-25\n---\n# Alpha\n\nBody.\n",
+    "utf8",
+  )
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const on = harness({ directory: root, canonical: root, options: { tools: false } })
+  const onCleanup = await setup(on)
+  try {
+    const context: SessionContextInput = { sessionID: "ses_1", system: [] }
+    await on.contextHook?.(context)
+    const text = context.system[0]?.text ?? ""
+    assert.match(text, /## Wiki digest/)
+    assert.match(text, /1 content page/)
+    assert.match(text, /digest test heading/)
+    assert.match(text, /concepts\/a/)
+    const second: SessionContextInput = { sessionID: "ses_1", system: [] }
+    await on.contextHook?.(second)
+    assert.equal(second.system[0]?.text, text, "digest must be stable within a setup")
+  } finally {
+    await onCleanup?.()
+  }
+
+  const off = harness({
+    directory: root,
+    canonical: root,
+    options: { tools: false, injectDigest: false },
+  })
+  const offCleanup = await setup(off)
+  try {
+    const context: SessionContextInput = { sessionID: "ses_1", system: [] }
+    await off.contextHook?.(context)
+    assert.doesNotMatch(context.system[0]?.text ?? "", /## Wiki digest/)
+  } finally {
+    await offCleanup?.()
+  }
+})
+
+test("capture nudge admits one synthetic reminder after edits without wiki_ingest", async () => {
+  const h = harness({ options: { captureNudge: true } })
+  const cleanup = await setup(h)
+
+  const after = h.toolHooks["execute.after"]
+  const idle = h.hooks["experimental.idle"]
+  assert.equal(typeof after, "function")
+  assert.equal(typeof idle, "function")
+  if (!after || !idle) return
+
+  await after({ tool: "edit", sessionID: "ses_edit", status: "completed", input: {} })
+  await idle({ sessionID: "ses_edit", background: [] })
+  assert.equal(h.syntheticCalls.length, 1)
+  assert.equal(h.syntheticCalls[0]?.sessionID, "ses_edit")
+  assert.match(h.syntheticCalls[0]?.text ?? "", /wiki_ingest/)
+  assert.match(h.syntheticCalls[0]?.text ?? "", /sourceRefs/)
+
+  // A second idle does not repeat the nudge.
+  await idle({ sessionID: "ses_edit", background: [] })
+  assert.equal(h.syntheticCalls.length, 1)
+
+  // A completed wiki_ingest suppresses the nudge.
+  await after({ tool: "edit", sessionID: "ses_captured", status: "completed", input: {} })
+  await after({
+    tool: "wiki_ingest",
+    sessionID: "ses_captured",
+    status: "completed",
+    result: { metadata: { page: "concepts/x" } },
+  })
+  await idle({ sessionID: "ses_captured", background: [] })
+  assert.equal(h.syntheticCalls.length, 1)
+
+  // Sessions without edits are not nudged.
+  await idle({ sessionID: "ses_readonly", background: [] })
+  assert.equal(h.syntheticCalls.length, 1)
+
+  // Pending background work defers the nudge without consuming it.
+  await after({ tool: "shell", sessionID: "ses_busy", status: "completed", input: {} })
+  await idle({ sessionID: "ses_busy", background: [{ kind: "shell" }] })
+  assert.equal(h.syntheticCalls.length, 1)
+  await idle({ sessionID: "ses_busy", background: [] })
+  assert.equal(h.syntheticCalls.length, 2)
+  assert.equal(h.syntheticCalls[1]?.sessionID, "ses_busy")
+
+  // Failed edits do not count as work.
+  await after({ tool: "edit", sessionID: "ses_failed", status: "error", error: { message: "no" } })
+  await idle({ sessionID: "ses_failed", background: [] })
+  assert.equal(h.syntheticCalls.length, 2)
+
+  await cleanup?.()
+  assert.equal(h.sessionHookDisposed, 2, "context and idle hooks are disposed")
+  assert.equal(h.toolHookDisposed, 1)
+})
+
+test("captureNudge is off by default and setup tolerates hosts without the hooks", async () => {
+  const plain = harness({ options: {} })
+  const plainCleanup = await setup(plain)
+  assert.equal(plain.hooks["experimental.idle"], undefined)
+  assert.equal(plain.toolHooks["execute.after"], undefined)
+  await plainCleanup?.()
+
+  const unsupported = harness({
+    options: { captureNudge: true },
+    omitToolHook: true,
+    rejectIdleHook: true,
+  })
+  const cleanup = await setup(unsupported)
+  assert.equal(typeof cleanup, "function")
+  await cleanup?.()
+})
+
+test("/wiki sync computes content drift and submits merge guidance", async () => {
+  const base = mkdtempSync(join(tmpdir(), "wiki-manager-sync-"))
+  const localRoot = join(base, "worktree")
+  const canonicalRoot = join(base, "canonical")
+  const make = (root: string, bodyB: string) => {
+    const wiki = join(root, ".opencode", "wiki")
+    mkdirSync(join(wiki, "concepts"), { recursive: true })
+    writeFileSync(join(wiki, "index.md"), "# Wiki index\n", "utf8")
+    writeFileSync(join(wiki, "log.md"), "# Wiki log\n", "utf8")
+    writeFileSync(
+      join(wiki, "concepts", "a.md"),
+      "---\ntitle: A\ntags: [wiki]\nsourceRefs: []\nlastReviewed: 2026-12-25\n---\n# A\n\nSame.\n",
+      "utf8",
+    )
+    writeFileSync(
+      join(wiki, "concepts", "b.md"),
+      `---\ntitle: B\ntags: [wiki]\nsourceRefs: []\nlastReviewed: 2026-12-25\n---\n# B\n\n${bodyB}\n`,
+      "utf8",
+    )
+  }
+  make(localRoot, "Local version.")
+  make(canonicalRoot, "Canonical version.")
+
+  const h = harness({ directory: localRoot, canonical: canonicalRoot, options: { tools: false } })
+  const cleanup = await setup(h)
+  try {
+    await h.commands[0]?.execute({
+      sessionID: "ses_1",
+      prompt: { text: "sync" },
+      delivery: "queue",
+    })
+    assert.equal(h.promptCalls.length, 1)
+    const text = h.promptCalls[0]?.text ?? ""
+    assert.match(text, /1 same \| 0 local-only \| 0 canonical-only \| 1 diverged/)
+    assert.match(text, /git add \.opencode\/wiki/)
+    assert.match(text, /cherry-pick/)
+    assert.match(text, /wiki_lint/)
+  } finally {
+    await cleanup?.()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test("wiki_context coverage gaps reach plugin storage and wiki_status reports them", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wiki-manager-coverage-"))
+  const wiki = join(root, ".opencode", "wiki")
+  mkdirSync(join(wiki, "concepts"), { recursive: true })
+  writeFileSync(join(wiki, "index.md"), "# Wiki index\n", "utf8")
+  writeFileSync(join(wiki, "log.md"), "# Wiki log\n", "utf8")
+  writeFileSync(
+    join(wiki, "concepts", "a.md"),
+    "---\ntitle: A\ntags: [wiki]\nsourceRefs: []\nlastReviewed: 2026-12-25\n---\n# A\n\nAlpha.\n",
+    "utf8",
+  )
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const h = harness({
+    directory: root,
+    canonical: root,
+    options: { role: "isolated", tools: true, writes: "auto" },
+  })
+  const cleanup = await setup(h)
+  try {
+    const contextTool = h.tools.find((tool) => tool.name === "wiki_context")
+    const statusTool = h.tools.find((tool) => tool.name === "wiki_status")
+    assert.ok(contextTool && statusTool)
+    if (!contextTool || !statusTool) return
+    await contextTool.execute({ paths: ["src/uncovered.ts"], query: "alpha" }, { sessionID: "ses_1" })
+    const status = (await statusTool.execute({}, { sessionID: "ses_1" })) as {
+      content: string
+      metadata?: Record<string, unknown>
+    }
+    assert.equal(status.metadata?.coverageBacklog, 1)
+    assert.match(status.content, /Coverage backlog/)
+    assert.match(status.content, /src\/uncovered\.ts/)
+    assert.ok(h.storageValues.size > 0, "coverage backlog should persist in plugin storage")
+  } finally {
+    await cleanup?.()
+  }
 })

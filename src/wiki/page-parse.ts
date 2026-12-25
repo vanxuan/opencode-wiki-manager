@@ -399,6 +399,60 @@ export function parseWikiSections(content: string): WikiSection[] {
   return sections.length > 0 ? sections : [{ heading: "", level: 0, line: 1, text: body.trim() }]
 }
 
+const CATALOG_WIKILINK =
+  /^\s*[-*+]\s+\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\](?:\s+[-–—:]\s*(.*))?\s*$/
+const CATALOG_MARKDOWN =
+  /^\s*[-*+]\s+\[[^\]]*\]\((?!https?:|mailto:|#)([^)\s#]+?\.(?:md|markdown))(?:#[^)\s]*)?(?:\s+["'][^"']*["'])?\)(?:\s+[-–—:]\s*(.*))?\s*$/
+
+/**
+ * Parse catalog summaries from `index.md` entries.
+ *
+ * Accepts wikilink and markdown catalog lines and wrapped summary lines
+ * indented under them. Returns normalized page id -> plain summary.
+ */
+export function parseCatalogSummaries(indexContent: string): Map<string, string> {
+  const text = indexContent.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+  const lines = text.split("\n")
+  const summaries = new Map<string, string>()
+  let inFence = false
+  let current: { id: string; summary: string } | undefined
+
+  const flush = () => {
+    if (!current) return
+    const summary = plainInline(current.summary)
+    if (summary.length > 0 && !summaries.has(current.id)) summaries.set(current.id, summary)
+    current = undefined
+  }
+
+  for (const line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      flush()
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+
+    if (current && /^\s+\S/.test(line)) {
+      current.summary = `${current.summary} ${line.trim()}`
+      continue
+    }
+    flush()
+
+    const wiki = CATALOG_WIKILINK.exec(line)
+    if (wiki) {
+      current = { id: normalizePageId(wiki[1] ?? ""), summary: wiki[3] ?? "" }
+      continue
+    }
+    const markdown = CATALOG_MARKDOWN.exec(line)
+    if (markdown) {
+      current = { id: normalizePageId(markdown[1] ?? ""), summary: markdown[2] ?? "" }
+    }
+  }
+  flush()
+
+  return summaries
+}
+
 /** First readable paragraph in the body, capped for an index summary. */
 export function pageSummary(content: string, maxChars = 240): string | undefined {
   const body = wikiBody(content).replace(/\r\n/g, "\n").replace(/\r/g, "\n")

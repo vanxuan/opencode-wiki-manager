@@ -21,8 +21,8 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
     description:
       `Build a small, task-oriented brief from \`${config.displayDir}\`. ` +
       "Call this before a non-trivial edit with the files you are about to touch and the task. " +
-      "It returns relevant pages, useful sections, related links, coverage gaps, and lastReviewed dates; " +
-      "set freshness:\"top\" to add git staleness for the top hits.",
+      "It returns path-first pages, useful sections, sourceRefs, review age, related links, coverage gaps, and lastReviewed dates; " +
+      "freshness:\"top\" (the default) adds git staleness for the top hits, and freshness:\"none\" skips it.",
     input: {
       type: "object",
       properties: {
@@ -47,7 +47,7 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
         freshness: {
           type: "string",
           enum: ["none", "top"],
-          description: "Run git staleness for the top pages (default none; slower).",
+          description: "Run git staleness for the top pages (default top; set none to skip the slower probe).",
         },
       },
       additionalProperties: false,
@@ -60,7 +60,7 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
       const tags = stringArray(args.tags)
       const budgetTokens = Math.max(250, Math.min(8000, integerValue(args.budgetTokens) ?? config.contextBudgetTokens ?? 1500))
       const limit = Math.max(1, Math.min(10, integerValue(args.limit) ?? 4))
-      const freshness = stringValue(args.freshness) === "top" ? "top" : "none"
+      const freshness = stringValue(args.freshness) === "none" ? "none" : "top"
 
       if (!query && !paths?.length && !tags?.length) {
         return { content: "Provide a query, paths, or tags for the brief." }
@@ -87,6 +87,16 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
         freshness,
         ...(config.gitCache ? { gitCache: config.gitCache } : {}),
       })
+
+      if (config.coverageStore) {
+        try {
+          const requested = paths ?? []
+          const covered = requested.filter((value) => !brief.missingPaths.includes(value))
+          await config.coverageStore.record(brief.missingPaths, covered)
+        } catch {
+          // Coverage feedback is advisory; storage failures must not fail the tool.
+        }
+      }
 
       const missingPathSamples = brief.missingPaths
         .slice(0, 4)

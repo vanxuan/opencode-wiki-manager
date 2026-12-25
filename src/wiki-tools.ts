@@ -56,8 +56,8 @@ function statusTool(config: WikiToolsConfig): ToolInfo {
   return {
     name: WIKI_STATUS_TOOL,
     description:
-      `Structural status of the project wiki at \`${config.displayDir}\`: page and directory counts, index/log presence, latest log entry, graph health (orphans, dangling links, index coverage, frontmatter), optional frontmatter aging, and the canonical checkout's page count plus page-set drift when running in a worktree. ` +
-      "Fast and git-free; use `wiki_lint` for staleness.",
+      `Structural status of the project wiki at \`${config.displayDir}\`: page and directory counts, index/log presence, latest log entry, page health, graph health (orphans, dangling links, index coverage, frontmatter), the coverage backlog recorded by \`wiki_context\`, optional frontmatter aging, and the canonical checkout's page count plus drift when running in a worktree. ` +
+      "Fast and git-free; use `wiki_lint` for staleness, hot uncovered files, and page-health details.",
     input: {
       type: "object",
       properties: {
@@ -113,8 +113,16 @@ function statusTool(config: WikiToolsConfig): ToolInfo {
       })
       const roots = resolver.listRoots()
       const unresolvedRoots = roots.filter((root) => !root.dir).map((root) => root.name)
+      let coverage: Awaited<ReturnType<NonNullable<typeof config.coverageStore>["list"]>> | undefined
+      if (config.coverageStore) {
+        try {
+          coverage = await config.coverageStore.list()
+        } catch {
+          coverage = []
+        }
+      }
       return {
-        content: formatWikiStatus(report, config.displayDir, comparison, contentComparison, roots),
+        content: formatWikiStatus(report, config.displayDir, comparison, contentComparison, roots, coverage),
         metadata: {
           tool: WIKI_STATUS_TOOL,
           exists: report.exists,
@@ -126,6 +134,8 @@ function statusTool(config: WikiToolsConfig): ToolInfo {
             ? { graphCached: graphTrace.cached, graphMs: graphTrace.durationMs }
             : {}),
           ...(report.aging ? { aging: report.aging.count } : {}),
+          pageHealth: report.pageHealth.length,
+          ...(coverage ? { coverageBacklog: coverage.length } : {}),
           ...(comparison ? { canonicalPages: comparison.pageCount } : {}),
           ...(contentComparison
             ? {
@@ -339,7 +349,7 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
   return {
     name: WIKI_LINT_TOOL,
     description:
-      `Deterministic health report for the wiki at \`${config.displayDir}\`: stale pages (git-verified sourceRefs newer than lastReviewed), unverified refs when git cannot answer, dead sourceRefs, unresolved roots, non-portable absolute refs, orphans, dangling links, frontmatter, and index coverage. ` +
+      `Deterministic health report for the wiki at \`${config.displayDir}\`: stale pages (git-verified sourceRefs newer than lastReviewed), unverified refs when git cannot answer, dead sourceRefs, unresolved roots, non-portable absolute refs, page health (oversized or heading-heavy pages), hot uncovered files from git churn, orphans, dangling links, frontmatter, and index coverage. ` +
       "`sourceRefs` use portable `root:path` names (`workspace`, `canonical`, or a sibling package). One bounded `git log` walk per repository; refs outside git are compared by mtime, and AGENTS.md/README.md/LICENSE churn is reported as low-signal. Use `page` or `dir` to focus the ref checks. Run this first for lint requests, fix findings, and append them to `log.md`.",
     input: {
       type: "object",
@@ -348,6 +358,12 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
           type: "integer",
           minimum: 1,
           description: "Also list pages not reviewed for more than this many days (aging, sources unchanged).",
+        },
+        hotDays: {
+          type: "integer",
+          minimum: 1,
+          maximum: 365,
+          description: "Window in days for the hot uncovered files report (full lints only, default 14).",
         },
         maxCommits: {
           type: "integer",
@@ -377,6 +393,8 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
       const maxCommits = integerValue(input.maxCommits)
       const page = stringValue(input.page)
       const dir = stringValue(input.dir)
+      const hotDaysInput = integerValue(input.hotDays)
+      const hotDays = hotDaysInput !== undefined && hotDaysInput >= 1 ? hotDaysInput : undefined
       const logger = config.logger
       const report = await lintWiki(config.wikiDir, config.workspace, {
         maxPages: config.maxPages,
@@ -391,6 +409,7 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
         ...(config.sourceRoots ? { sourceRoots: config.sourceRoots } : {}),
         ...(config.gitCache ? { gitCache: config.gitCache } : {}),
         ...(maxCommits !== undefined ? { maxCommits } : {}),
+        ...(hotDays !== undefined ? { hotDays } : {}),
         ...(page ? { page } : {}),
         ...(dir ? { dir } : {}),
       })
@@ -437,6 +456,9 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
         ).length,
         nonPortable: report.portability.length,
         encoding: report.encodingIssues.length,
+        pageHealth: report.pageHealth.length,
+        hotUncovered: report.hotUncovered?.files.length ?? 0,
+        ...(report.hotUncovered ? { hotDays: report.hotUncovered.days } : {}),
         orphans: report.orphans.length,
         dangling: report.dangling.length,
         uncataloged: report.uncataloged.length,
@@ -476,6 +498,7 @@ function lintTool(config: WikiToolsConfig): ToolInfo {
         for (const dangling of report.dangling) ids.add(dangling.fromId)
         for (const entry of report.portability) ids.add(entry.id)
         for (const entry of report.encodingIssues) ids.add(entry.id)
+        for (const entry of report.pageHealth) ids.add(entry.id)
         metadata.findingIds = [...ids].sort().slice(0, 50)
         metadata.findingIdsTruncated = ids.size > 50
       }

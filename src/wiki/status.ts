@@ -6,6 +6,8 @@ import { readFileSync, realpathSync } from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { getWikiGraph, type WikiGraphTrace } from "./graph.js"
+import type { CoverageEntry } from "./coverage.js"
+import { analyzePageHealth, formatByteSize, PAGE_H2_WARN_COUNT, PAGE_SIZE_WARN_BYTES } from "./page-health.js"
 import type { SourceRootInfo } from "./source-refs.js"
 import type { WikiContentComparison } from "./sync.js"
 
@@ -28,6 +30,8 @@ export interface WikiStatusReport {
   uncataloged: number
   pagesMissingFrontmatter: number
   frontmatterIssues: number
+  /** Pages over the size/heading budget; advisory split candidates. */
+  pageHealth: { id: string; bytes: number; headings: number; oversized: boolean; headingHeavy: boolean }[]
   truncated: boolean
   /** Pages whose frontmatter lastReviewed is older than the requested window. */
   aging?: {
@@ -104,12 +108,17 @@ export function inspectWiki(
       uncataloged: 0,
       pagesMissingFrontmatter: 0,
       frontmatterIssues: 0,
+      pageHealth: [],
       truncated: false,
     }
   }
 
   const contentNodes = [...graph.pages.values()].filter((node) => node.isContent)
   const contentPageIds = contentNodes.map((node) => node.id).sort()
+  const pageHealth = contentNodes
+    .map((node) => ({ id: node.id, ...analyzePageHealth(node.content) }))
+    .filter((entry) => entry.oversized || entry.headingHeavy)
+    .sort((left, right) => left.id.localeCompare(right.id))
   const counts = new Map<string, number>()
   for (const node of graph.pages.values()) {
     const slash = node.id.lastIndexOf("/")
@@ -160,6 +169,7 @@ export function inspectWiki(
     uncataloged: graph.uncataloged.length,
     pagesMissingFrontmatter: graph.pagesMissingFrontmatter.length,
     frontmatterIssues: graph.frontmatterIssues.length,
+    pageHealth,
     truncated: graph.truncated,
     ...(aging ? { aging } : {}),
   }
@@ -181,6 +191,7 @@ export function formatWikiStatus(
   canonical?: WikiStatusCanonical,
   content?: WikiContentComparison,
   roots?: SourceRootInfo[],
+  coverage?: readonly CoverageEntry[],
 ): string {
   if (!report.exists) {
     if (canonical?.exists) {
@@ -205,7 +216,24 @@ export function formatWikiStatus(
     `- index.md: ${report.hasIndex ? "present" : "**missing**"}; log.md: ${report.hasLog ? "present" : "**missing**"}`,
     report.latestLogEntry ? `- Latest log: \`${report.latestLogEntry}\`` : "- Latest log: no entries",
     `- Structure: orphans ${report.orphans} | dangling ${report.dangling} | uncataloged ${report.uncataloged} | missing frontmatter ${report.pagesMissingFrontmatter} | frontmatter issues ${report.frontmatterIssues}`,
+    `- Page health: ${report.pageHealth.length} flagged` +
+      (report.pageHealth.length > 0
+        ? ` (over ${PAGE_SIZE_WARN_BYTES.toLocaleString("en-US")} bytes or ${PAGE_H2_WARN_COUNT} level-2 headings): ${report.pageHealth
+            .slice(0, 10)
+            .map((entry) => `\`${entry.id}\` (${formatByteSize(entry.bytes)}, ${entry.headings} H2)`)
+            .join(", ")}${report.pageHealth.length > 10 ? ", ..." : ""}`
+        : ` (over ${PAGE_SIZE_WARN_BYTES.toLocaleString("en-US")} bytes or ${PAGE_H2_WARN_COUNT} level-2 headings)`),
   ]
+
+  if (coverage && coverage.length > 0) {
+    const listed = coverage
+      .slice(0, 10)
+      .map((entry) => `\`${entry.path}\` (${entry.count}x)`)
+      .join(", ")
+    lines.push(
+      `- Coverage backlog (requested by \`wiki_context\`, no page sourceRef): ${coverage.length}${listed ? `: ${listed}${coverage.length > 10 ? ", ..." : ""}` : ""}`,
+    )
+  }
 
   if (roots && roots.length > 0) {
     const listed = roots
