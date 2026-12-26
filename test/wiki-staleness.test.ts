@@ -604,12 +604,37 @@ test("a durable history cache ignores an expired entry", async (t) => {
 
   const key = gitWalkCacheKey(fixture.root)
   const entry = storage.values.get(key) as GitWalkCacheEntry
-  storage.values.set(key, { ...entry, at: Date.now() - 11 * 60_000 })
+  storage.values.set(key, { ...entry, at: Date.now() - 13 * 60 * 60_000 })
   clearGitCache()
   const second = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
 
   assert.equal(second.cached, false)
   assert.equal(second.ok, true)
+})
+
+test("a HEAD-matched durable history cache survives the old 10-minute window", async (t) => {
+  const fixture = makeRepo()
+  if (!fixture) {
+    t.skip("git unavailable")
+    return
+  }
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
+
+  const storage = memoryStorage()
+  const cache = createGitWalkCache(storage)
+  assert.ok(cache)
+  const first = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
+  assert.equal(first.cached, false)
+
+  const key = gitWalkCacheKey(fixture.root)
+  const entry = storage.values.get(key) as GitWalkCacheEntry
+  storage.values.set(key, { ...entry, at: Date.now() - 30 * 60_000 })
+  clearGitCache()
+  const second = await getFileTouchTimestamps(fixture.root, "2025-01-01", 500, { cache })
+
+  assert.equal(second.cached, true)
+  assert.equal(second.ok, true)
+  assert.equal(second.commitCount, first.commitCount)
 })
 
 test("a durable history cache ignores malformed storage", async (t) => {

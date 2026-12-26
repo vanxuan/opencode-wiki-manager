@@ -1,6 +1,6 @@
 {
   "name": "opencode-wiki-manager",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "OpenCode 2 plugin for an agent-first, merge-safe team wiki: typed records (knowledge, skill, instruction), path-aware recall, create/update/delete capture, and deterministic health checks in plain markdown.",
   "type": "module",
   "license": "MIT",

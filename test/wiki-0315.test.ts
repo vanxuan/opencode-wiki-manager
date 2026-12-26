@@ -336,8 +336,15 @@ test("wiki_context defaults to top freshness and accepts freshness none", async 
     metadata?: Record<string, unknown>
   }
   assert.equal(top.metadata?.freshness, "top")
+  assert.equal(top.metadata?.budgetTokens, 1500)
   assert.equal(typeof top.metadata?.freshMs, "number")
   assert.match(top.content, /Freshness:/)
+
+  const capped = (await contextTool.execute({ query: "module budget", budgetTokens: 2000 }, context)) as {
+    content: string
+    metadata?: Record<string, unknown>
+  }
+  assert.equal(capped.metadata?.budgetTokens, 2000)
 
   const none = (await contextTool.execute({ query: "module budget", freshness: "none" }, context)) as {
     content: string

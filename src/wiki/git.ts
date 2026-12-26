@@ -238,8 +238,14 @@ export const GIT_SLOW_WALK_MS = 10_000
  * Per-process cache: a repeat lint should not re-walk history. HEAD is the
  * correctness key, so an unchanged HEAD makes the walk immutable; the TTL only
  * bounds memory and covers shallow-fetch/graft changes that leave HEAD alone.
+ *
+ * The 0.4.1 host window showed `wiki_context` calls 21-35 minutes apart all
+ * missing the old 10-minute TTL (`freshCached: 0`, 465-962 ms git walks) even
+ * though the repository HEAD had not moved in days. Working-tree changes are
+ * scanned separately when needed, so a HEAD-matched history walk stays valid
+ * for a full working day.
  */
-const TOUCH_CACHE_TTL_MS = 10 * 60_000
+const TOUCH_CACHE_TTL_MS = 12 * 60 * 60_000
 const TOUCH_CACHE_LIMIT = 64
 const touchCache = new Map<string, TouchCacheEntry>()
 // Exact-window walks (for commit counts) must not reuse a wider staleness

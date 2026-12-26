@@ -870,17 +870,6 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     }
   }
 
-  const logEnabled = input.log !== false && action !== "unchanged" && !(mode === "append" && duplicateAppend)
-  const logInput = input.log === false ? undefined : input.log ?? {}
-  const logFile: WikiLogEntryFile | undefined = logEnabled
-    ? createLogEntryFile(input.wikiDir, {
-        date: today,
-        op: logInput?.op ?? (existing ? "update" : "ingest"),
-        title,
-        details: logInput?.details ?? [],
-      })
-    : undefined
-
   const suggestedLinks = findSuggestedLinks(input.wikiDir, id, title, tags, sourceRefs)
   const backlinks: WikiBacklink[] = []
   const backlinkChanges: WikiFileChange[] = []
@@ -895,6 +884,20 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
       if (linked.changed) backlinkChanges.push({ path: source.path, content: linked.content })
     }
   }
+
+  // An unchanged target record can still change linked records through
+  // `linkFrom`; that mutation needs a log entry just like a page write.
+  const backlinksChanged = backlinkChanges.length > 0
+  const logInput = input.log === false ? undefined : input.log ?? {}
+  const logFile: WikiLogEntryFile | undefined =
+    input.log !== false && !(mode === "append" && duplicateAppend) && (action !== "unchanged" || backlinksChanged)
+      ? createLogEntryFile(input.wikiDir, {
+          date: today,
+          op: logInput?.op ?? (existing ? "update" : "ingest"),
+          title,
+          details: logInput?.details ?? [],
+        })
+      : undefined
 
   const result: WikiWriteResult = {
     action,

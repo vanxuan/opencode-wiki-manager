@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.2 - 2026-12-26
+
+- **Unchanged record with new `linkFrom` backlinks is logged.** In the 0.4.1
+  host window a `wiki_ingest` on `concepts/voice-paths-test-coverage` returned
+  `action: "unchanged"`, `log: "skipped"`, and `backlinksAdded: 2`: the two
+  backlink files were written but the log entry decision was made before
+  backlinks were computed. `writeWikiPage` now creates the immutable log entry
+  when backlinks change, and a repeated call reports `already-linked` and
+  skips the log; the unchanged target page is still skipped by
+  `writeWikiChanges`.
+- **HEAD-keyed history cache TTL raised from 10 min to 12 h.** The 0.4.1
+  host window's `wiki_context` calls on my-srekf-nav were 21-35 minutes apart
+  and every one had `freshCached: 0` with 465-962 ms git walks despite an
+  unchanged HEAD. HEAD still invalidates a walk immediately, and dirty-tree
+  scans still run when a ref is newer than its review cutoff; only the idle
+  expiry changed. Durable cache entries use the same TTL.
+- **`wiki_context` tool metadata logs `budgetTokens`.** The requested budget
+  (per-call `budgetTokens` or `contextBudgetTokens`) now sits beside `tokens`
+  in tool metadata/debug lines, so a brief over the 1,500 default can be
+  attributed to an explicit caller budget instead of looking like a budget
+  bug.
+- Validation: 174 tests (173 pass, 1 symlink skip on Windows), typecheck clean.
+
 ## 0.4.1 - 2026-12-26
 
 - **Log entry failure no longer loses the record write.** In the 2026-12-25/26

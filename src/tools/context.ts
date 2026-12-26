@@ -122,6 +122,7 @@ export function contextTool(config: WikiToolsConfig): ToolInfo {
         content: brief.text,
         metadata: {
           tokens: brief.tokens,
+          budgetTokens,
           hits: brief.hits.length,
           ...(kind ? { kind } : {}),
           missingPaths: brief.missingPaths.length,

@@ -377,6 +377,54 @@ test("linkFrom validates target pages atomically and dryRun writes nothing", () 
   assert.throws(() => read(dir, "concepts/new.md"))
 })
 
+test("linkFrom backlinks on an unchanged record are logged and repeated links are not", () => {
+  const dir = makeWiki()
+  writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/target",
+    title: "Target",
+    summary: "Target summary.",
+    body: "Target body.",
+    today: "2026-12-23",
+  })
+  writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/source",
+    title: "Source",
+    summary: "Source summary.",
+    body: "Source body.",
+    today: "2026-12-23",
+  })
+  const logsBefore = readLogEntries(dir).length
+
+  const linked = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/target",
+    mode: "update",
+    linkFrom: ["concepts/source"],
+    today: "2026-12-23",
+  })
+  assert.equal(linked.action, "unchanged")
+  assert.equal(linked.log, "recorded")
+  assert.ok(linked.logEntry)
+  assert.deepEqual(linked.backlinks, [{ page: "concepts/source", action: "linked" }])
+  assert.match(read(dir, "concepts/source.md"), /## Related\n\n- \[\[concepts\/target\]\]\n$/)
+  assert.equal(readLogEntries(dir).length, logsBefore + 1)
+
+  const again = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/target",
+    mode: "update",
+    linkFrom: ["concepts/source"],
+    today: "2026-12-23",
+  })
+  assert.equal(again.action, "unchanged")
+  assert.equal(again.log, "skipped")
+  assert.equal(again.logEntry, undefined)
+  assert.deepEqual(again.backlinks, [{ page: "concepts/source", action: "already-linked" }])
+  assert.equal(readLogEntries(dir).length, logsBefore + 1)
+})
+
 test("writeWikiPage leaves legacy duplicate index entries untouched and warns about nothing", () => {
   const dir = makeWiki()
   const indexPath = path.join(dir, "index.md")
