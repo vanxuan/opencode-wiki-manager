@@ -478,6 +478,7 @@ test("writes and deletes leave legacy index.md and log.md untouched", () => {
 // AC-5: log entries are immutable single-entry files under log/.
 test("log entries are standalone files and combine with the legacy log for reads", async () => {
   const legacyLog = "# Wiki log\n\n## [2026-12-01] fix | Old fix\n- Fixed one.\n"
+  const today = new Date().toISOString().slice(0, 10)
   const dir = makeWiki({ "log.md": legacyLog })
   try {
     const first = writeWikiPage({
@@ -488,14 +489,14 @@ test("log entries are standalone files and combine with the legacy log for reads
       summary: "Alpha.",
       sourceRefs: [],
       body: "Body.",
-      today: "2026-12-25",
+      today,
       log: { op: "ingest", details: ["Captured alpha."] },
       knownPages: new Set(),
     })
     assert.equal(first.log, "recorded")
     assert.equal(logFiles(dir).length, 1)
     assert.equal(read(dir, "log.md"), legacyLog)
-    assert.match(read(dir, first.logEntry!), /## \[2026-12-25\] ingest \| Alpha finding/)
+    assert.match(read(dir, first.logEntry!), new RegExp(`## \\[${today}\\] ingest \\| Alpha finding`))
     assert.match(read(dir, first.logEntry!), /- Captured alpha\./)
 
     const skipped = writeWikiPage({
@@ -550,8 +551,11 @@ test("log entries are standalone files and combine with the legacy log for reads
     const status = inspectWiki(dir)
     assert.equal(status.recordKinds.knowledge, 2)
     assert.equal(status.logEntries, 3)
-    assert.equal(status.latestLogEntry, "## [2026-12-25] note | Team sync")
-    assert.match(formatWikiStatus(status, ".opencode/wiki"), /Latest log: `## \[2026-12-25\] note \| Team sync`/)
+    assert.equal(status.latestLogEntry, `## [${today}] note | Team sync`)
+    assert.match(
+      formatWikiStatus(status, ".opencode/wiki"),
+      new RegExp(`Latest log: \`## \\[${today}\\] note \\| Team sync\``),
+    )
 
     const digest = buildWikiDigest({ graph })
     assert.match(digest, /Team sync/)

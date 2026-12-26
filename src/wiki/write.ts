@@ -362,6 +362,19 @@ function todayDefault(): string {
   return new Date().toISOString().slice(0, 10)
 }
 
+/** Bounded error detail for a failed best-effort log entry write. */
+function logWriteReason(error: unknown): string {
+  const detail = (error instanceof Error ? error.message : String(error))
+    .replace(/\s+/g, " ")
+    .trim()
+  return detail.length > 160 ? `${detail.slice(0, 157)}...` : detail
+}
+
+function logWriteWarning(id: string, verb: string, error: unknown): string {
+  const reason = logWriteReason(error)
+  return `Log entry for ${verb} "${id}" could not be written${reason ? `: ${reason}` : "."}`
+}
+
 function readExisting(wikiDir: string, id: string): { path: string; content: string; parsed: ReturnType<typeof parseWikiPage>; rev: string } | undefined {
   const target = pagePath(wikiDir, id)
   if (!existsSync(target)) return undefined
@@ -369,7 +382,7 @@ function readExisting(wikiDir: string, id: string): { path: string; content: str
   return { path: target, content, parsed: parseWikiPage(content), rev: pageRevision(content) }
 }
 
-/** Write a page, index, and log as one rollback-capable batch. */
+/** Write a set of file changes as one rollback-capable batch. */
 export function writeWikiChanges(wikiDir: string, changes: WikiFileChange[]): string[] {
   const changed: WikiFileChange[] = []
   for (const change of changes) {
@@ -910,8 +923,21 @@ export function writeWikiPage(input: WikiWriteInput): WikiWriteResult {
     { path: pagePath(input.wikiDir, id), content: rendered },
     ...backlinkChanges,
   ]
-  if (logFile) changes.push({ path: logFile.path, content: logFile.content })
   writeWikiChanges(input.wikiDir, changes)
+
+  // The log entry is best-effort: an unwritable log/ directory must not lose
+  // the record and its backlinks (the 0.4.0 Magento EACCES regression made
+  // wiki_ingest fail until the caller disabled logging with log:false).
+  if (logFile) {
+    try {
+      writeWikiChanges(input.wikiDir, [{ path: logFile.path, content: logFile.content }])
+    } catch (error) {
+      result.log = "skipped"
+      delete result.logEntry
+      warnings.push(logWriteWarning(id, "writing", error))
+      warningKinds.logWriteFailed = (warningKinds.logWriteFailed ?? 0) + 1
+    }
+  }
 
   return result
 }
@@ -980,10 +1006,10 @@ export function deleteWikiPage(input: WikiDeleteInput): WikiDeleteResult {
   if (logFile) {
     try {
       writeWikiChanges(input.wikiDir, [{ path: logFile.path, content: logFile.content }])
-    } catch {
+    } catch (error) {
       result.log = "skipped"
       delete result.logEntry
-      warnings.push(`Log entry for deleting "${id}" could not be written.`)
+      warnings.push(logWriteWarning(id, "deleting", error))
       warningKinds.logWriteFailed = (warningKinds.logWriteFailed ?? 0) + 1
     }
   }

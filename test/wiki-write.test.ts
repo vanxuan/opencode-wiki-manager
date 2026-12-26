@@ -88,6 +88,29 @@ test("writeWikiPage creates a typed record and an immutable log entry without to
   assert.equal(readLogEntries(dir).at(-1)?.title, "New page")
 })
 
+test("page write survives an unwritable log directory and reports logWriteFailed", () => {
+  const dir = makeWiki()
+  // A regular file at <wiki>/log makes the immutable log entry unwritable.
+  writeFileSync(path.join(dir, "log"), "not a directory", "utf8")
+  const result = writeWikiPage({
+    wikiDir: dir,
+    page: "concepts/no-log",
+    title: "No log",
+    summary: "Saves the page despite a log failure.",
+    sourceRefs: [],
+    body: "Body.",
+    knownPages: new Set(["concepts/existing"]),
+    today: "2026-12-07",
+  })
+
+  assert.equal(result.action, "created")
+  assert.equal(result.log, "skipped")
+  assert.equal(result.logEntry, undefined)
+  assert.equal(result.warningKinds.logWriteFailed, 1)
+  assert.ok(result.warnings.some((warning) => /could not be written/.test(warning)))
+  assert.match(read(dir, "concepts/no-log.md"), /# No log/)
+})
+
 test("updating a page preserves omitted metadata and the review date", () => {
   const dir = makeWiki()
   const result = writeWikiPage({

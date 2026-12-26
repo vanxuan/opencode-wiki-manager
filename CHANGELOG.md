@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.1 - 2026-12-26
+
+- **Log entry failure no longer loses the record write.** In the 2026-12-25/26
+  Magento window (`/var/www/html/ecom-headless/.opencode/wiki/log` was
+  root-owned mode 755 while OpenCode runs as `www-data`), the first 0.4.0
+  `wiki_ingest` failed with `EACCES` and the model then passed `log: false` on
+  every later ingest, so all 0.4.0 writes logged `log: "skipped"`. `wiki_ingest`
+  now writes the record and any `linkFrom` backlinks as one atomic batch first,
+  then attempts the immutable `log/` entry in a separate batch. If the log
+  entry cannot be written, the record stays saved, the result reports
+  `log: "skipped"`, omits `logEntry`, adds a `logWriteFailed` warning (with a
+  bounded error reason), and increments `warningKinds.logWriteFailed`; the same
+  warning detail is reported by `wiki_delete`.
+- Fixed the date-dependent `wiki-040` log test that hardcoded 2026-12-25 for a
+  log entry created with the wall clock (failed from 2026-12-26 onward), and
+  added a cross-platform test where `<wiki>/log` is a regular file so the page
+  write must survive the log failure.
+- Validation: 172 tests (171 pass, 1 symlink skip on Windows), typecheck clean.
+
 ## 0.4.0 - 2026-12-25
 
 - **Typed team records: knowledge, skill, and instruction.** Content frontmatter
